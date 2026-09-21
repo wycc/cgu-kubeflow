@@ -432,6 +432,20 @@
   {{ sshCommand }}
 </lib-details-list-item>
 
+<lib-details-list-item
+  key="notebook share link ( editable )"
+  [copyValue]="notebookShareLinkEditable"
+>
+  {{ notebookShareLinkEditable }}
+</lib-details-list-item>
+
+<lib-details-list-item
+  key="notebook share link ( view )"
+  [copyValue]="notebookShareLinkView"
+>
+  {{ notebookShareLinkView }}
+</lib-details-list-item>
+
 <lib-content-list-item key="Environment">
   <lib-variables-group-table
     [envGroups]="envGroups"

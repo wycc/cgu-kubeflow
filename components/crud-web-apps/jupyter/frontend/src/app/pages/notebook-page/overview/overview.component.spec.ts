@@ -122,6 +122,16 @@ describe('OverviewComponent', () => {
     expect(component.sshCommand).toBe(`ssh -p 31234 jovyan@${host}`);
   });
 
+  it('should build notebook share links from namespace and name', () => {
+    const base = window.location.href.replace(window.location.pathname, '');
+    expect(component.notebookShareLinkEditable).toBe(
+      `${base}/_/jupyter/notebook/auto-start/${mockNotebook.metadata.namespace}/${mockNotebook.metadata.name}/`,
+    );
+    expect(component.notebookShareLinkView).toBe(
+      `${base}/_/jupyter/notebook/auto-start/${mockNotebook.metadata.namespace}/${mockNotebook.metadata.name}/view/`,
+    );
+  });
+
   it('should parse domain and IPv4 URLs without ports', () => {
     expect(getHostFromHref('https://kflow2.cgu.edu.tw/jupyter/')).toBe(
       'kflow2.cgu.edu.tw',

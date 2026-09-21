@@ -337,6 +337,24 @@ export class OverviewComponent implements OnInit, OnDestroy {
     return `ssh -p ${this.nodePortText} jovyan@${this.nodeIpText}`;
   }
 
+  get notebookShareLinkEditable(): string {
+    return this.getNotebookShareLink(false);
+  }
+
+  get notebookShareLinkView(): string {
+    return this.getNotebookShareLink(true);
+  }
+
+  private getNotebookShareLink(viewOnly: boolean): string {
+    if (!this.notebook?.metadata?.namespace || !this.notebook?.metadata?.name) {
+      return '';
+    }
+
+    const baseUrl = window.location.href.replace(window.location.pathname, '');
+    const suffix = viewOnly ? '/view/' : '/';
+    return `${baseUrl}/_/jupyter/notebook/auto-start/${this.notebook.metadata.namespace}/${this.notebook.metadata.name}${suffix}`;
+  }
+
   constructor(
     private fb: FormBuilder,
     public backend: JWABackendService,
