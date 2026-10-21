@@ -13,9 +13,12 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 
+	apierrs "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -282,9 +285,10 @@ var _ = Describe("PVCViewer controller", func() {
 				HaveKeyWithValue(nameLabelKey, pvcViewer.Name),
 				HaveKeyWithValue(instanceLabelKey, resourcePrefix+pvcViewer.Name),
 				HaveKeyWithValue(partOfLabelKey, partOfLabelValue)))
+			// The public share routes come first, the main route is last
 			http := virtualService.Object["spec"].(map[string]interface{})["http"]
-			Expect(http).Should(HaveLen(1))
-			http0 := http.([]interface{})[0].(map[string]interface{})
+			Expect(http).Should(HaveLen(len(publicPaths) + 1))
+			http0 := http.([]interface{})[len(publicPaths)].(map[string]interface{})
 			Expect(http0["timeout"]).Should(BeNil())
 			expectedRewrite := fmt.Sprintf("%s/%s/%s/", basePrefix, testHelper.namespace, pvcViewer.Name)
 			Expect(http0["match"].([]interface{})[0].(map[string]interface{})["uri"].(map[string]interface{})["prefix"]).Should(Equal(expectedRewrite))
@@ -318,12 +322,12 @@ var _ = Describe("PVCViewer controller", func() {
 				if err := testHelper.GetRelatedResource(pvcViewer, virtualService); err != nil {
 					return false, err
 				}
-				return virtualService.Object["spec"].(map[string]interface{})["http"].([]interface{})[0].(map[string]interface{})["timeout"] != nil, nil
+				return virtualService.Object["spec"].(map[string]interface{})["http"].([]interface{})[len(publicPaths)].(map[string]interface{})["timeout"] != nil, nil
 			}, timeout, interval).Should(BeTrue())
 			Expect(virtualService.Object["metadata"].(map[string]interface{})["ownerReferences"]).Should(HaveLen(1))
 			http = virtualService.Object["spec"].(map[string]interface{})["http"]
-			Expect(http).Should(HaveLen(1))
-			http0 = http.([]interface{})[0].(map[string]interface{})
+			Expect(http).Should(HaveLen(len(publicPaths) + 1))
+			http0 = http.([]interface{})[len(publicPaths)].(map[string]interface{})
 			Expect(http0["timeout"]).Should(Equal(newTimeout))
 			expectedRewrite = fmt.Sprintf("%s/%s/%s/", newBasePrefix, testHelper.namespace, pvcViewer.Name)
 			Expect(http0["match"].([]interface{})[0].(map[string]interface{})["uri"].(map[string]interface{})["prefix"]).Should(Equal(expectedRewrite))
@@ -331,6 +335,95 @@ var _ = Describe("PVCViewer controller", func() {
 
 			By("Deleting the PVCViewer")
 			Expect(virtualService.Object["metadata"].(map[string]interface{})["ownerReferences"]).Should(HaveLen(1))
+		})
+
+		It("Should route public share paths ahead of the main route", func() {
+			getObj := func(apiVersion, kind, namespace, name string) (*unstructured.Unstructured, error) {
+				obj := &unstructured.Unstructured{}
+				obj.SetAPIVersion(apiVersion)
+				obj.SetKind(kind)
+				err := k8sClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, obj)
+				return obj, err
+			}
+			legacyVS := func(name string) *unstructured.Unstructured {
+				vs := &unstructured.Unstructured{Object: map[string]interface{}{
+					"apiVersion": "networking.istio.io/v1beta1",
+					"kind":       "VirtualService",
+					"metadata":   map[string]interface{}{"name": name, "namespace": testHelper.namespace},
+					"spec": map[string]interface{}{
+						"hosts": []string{"*"},
+						"http": []interface{}{map[string]interface{}{
+							"route": []interface{}{map[string]interface{}{
+								"destination": map[string]interface{}{"host": "legacy"},
+							}},
+						}},
+					},
+				}}
+				return vs
+			}
+
+			pvcViewer := testHelper.CreateViewer(&kubefloworgv1alpha1.PVCViewerSpec{
+				PVC: "test-pvc",
+				Networking: kubefloworgv1alpha1.Networking{
+					TargetPort: intstr.IntOrString{IntVal: 8080},
+					BasePrefix: "/pvcviewers",
+				},
+			})
+			prefix := fmt.Sprintf("/pvcviewers/%s/%s/", testHelper.namespace, pvcViewer.Name)
+
+			By("Ordering the public routes before the main route")
+			virtualService := virtualServiceTemplate.DeepCopy()
+			Eventually(func() error {
+				return testHelper.GetRelatedResource(pvcViewer, virtualService)
+			}, timeout, interval).Should(Succeed())
+			http := virtualService.Object["spec"].(map[string]interface{})["http"].([]interface{})
+			Expect(http).Should(HaveLen(4))
+			for i, p := range []struct{ kind, path string }{
+				{"share", "share/"}, {"static", "static/"}, {"api-public", "api/public/"},
+			} {
+				route := http[i].(map[string]interface{})
+				Expect(route["name"]).Should(Equal(fmt.Sprintf("pvcviewer-%s-%s-%s-public", testHelper.namespace, pvcViewer.Name, p.kind)))
+				Expect(route["match"].([]interface{})[0].(map[string]interface{})["uri"].(map[string]interface{})["prefix"]).Should(Equal(prefix + p.path))
+				Expect(route).ShouldNot(HaveKey("rewrite"))
+			}
+			Expect(http[3].(map[string]interface{})["match"].([]interface{})[0].(map[string]interface{})["uri"].(map[string]interface{})["prefix"]).Should(Equal(prefix))
+
+			By("Letting the public share API through without a login")
+			efName := fmt.Sprintf("bypass-auth-pvcviewer-api-public-%s-%s", testHelper.namespace, pvcViewer.Name)
+			Eventually(func() error {
+				_, err := getObj("networking.istio.io/v1alpha3", "EnvoyFilter", "istio-system", efName)
+				return err
+			}, timeout, interval).Should(Succeed())
+			gwAP, err := getObj("security.istio.io/v1", "AuthorizationPolicy", "istio-system",
+				fmt.Sprintf("allow-pvcviewer-api-public-%s-%s-gw", testHelper.namespace, pvcViewer.Name))
+			Expect(err).ShouldNot(HaveOccurred())
+			paths, _, _ := unstructured.NestedSlice(gwAP.Object, "spec", "rules")
+			Expect(fmt.Sprint(paths)).Should(ContainSubstring(prefix + "api/public/*"))
+			Eventually(func() error {
+				_, err := getObj("security.istio.io/v1", "AuthorizationPolicy", testHelper.namespace,
+					fmt.Sprintf("allow-pvcviewer-api-public-%s-inbound", pvcViewer.Name))
+				return err
+			}, timeout, interval).Should(Succeed())
+
+			By("Deleting legacy share VirtualServices this viewer owns, and only those")
+			foreign := legacyVS("pvcviewer-static-" + pvcViewer.Name)
+			Expect(k8sClient.Create(ctx, foreign)).Should(Succeed())
+			owned := legacyVS("pvcviewer-share-" + pvcViewer.Name)
+			Expect(ctrl.SetControllerReference(pvcViewer, owned, k8sClient.Scheme())).Should(Succeed())
+			Expect(k8sClient.Create(ctx, owned)).Should(Succeed())
+			Eventually(func() bool {
+				_, err := getObj("networking.istio.io/v1beta1", "VirtualService", testHelper.namespace, owned.GetName())
+				return apierrs.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
+			_, err = getObj("networking.istio.io/v1beta1", "VirtualService", testHelper.namespace, foreign.GetName())
+			Expect(err).ShouldNot(HaveOccurred())
+
+			By("Cleaning up istio-system when the viewer is deleted")
+			Expect(k8sClient.Delete(ctx, pvcViewer)).Should(Succeed())
+			Eventually(func() bool {
+				_, err := getObj("networking.istio.io/v1alpha3", "EnvoyFilter", "istio-system", efName)
+				return apierrs.IsNotFound(err)
+			}, timeout, interval).Should(BeTrue())
 		})
 
 		It("Should update status", func() {

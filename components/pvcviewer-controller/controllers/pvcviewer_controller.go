@@ -82,7 +82,7 @@ var (
 // Add permissions to create child resources
 // +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update
-// +kubebuilder:rbac:groups=networking.istio.io,resources=virtualservices,verbs=get;list;watch;create;update
+// +kubebuilder:rbac:groups=networking.istio.io,resources=virtualservices,verbs=get;list;watch;create;update;delete
 
 // Add permissions to read external resources
 // +kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch
@@ -318,7 +318,7 @@ func (r *PVCViewerReconciler) reconcileVirtualService(ctx context.Context, log l
 		createVirtualService = true
 	}
 
-	prefix := fmt.Sprintf("%s/%s/%s/", viewer.Spec.Networking.BasePrefix, viewer.Namespace, viewer.Name)
+	prefix := viewerPrefix(viewer)
 	rewrite := prefix
 	if viewer.Spec.Networking.Rewrite != "" {
 		rewrite = viewer.Spec.Networking.Rewrite
@@ -335,41 +335,43 @@ func (r *PVCViewerReconciler) reconcileVirtualService(ctx context.Context, log l
 		istioGateway = defaultIstioGateway
 	}
 
+	mainRoute := map[string]interface{}{
+		"match": []interface{}{
+			map[string]interface{}{
+				"uri": map[string]interface{}{
+					"prefix": prefix,
+				},
+			},
+		},
+		"rewrite": map[string]interface{}{
+			"uri": rewrite,
+		},
+		"route": []interface{}{
+			map[string]interface{}{
+				"destination": map[string]interface{}{
+					"host": service,
+					"port": map[string]interface{}{
+						"number": int64(servicePort),
+					},
+				},
+			},
+		},
+		"timeout": timeout,
+	}
+
 	virtualService.Object["spec"] = map[string]interface{}{
 		"hosts": []string{"*"},
 		"gateways": []string{
 			istioGateway,
 		},
-		"http": []interface{}{
-			map[string]interface{}{
-				"match": []interface{}{
-					map[string]interface{}{
-						"uri": map[string]interface{}{
-							"prefix": prefix,
-						},
-					},
-				},
-				"rewrite": map[string]interface{}{
-					"uri": rewrite,
-				},
-				"route": []interface{}{
-					map[string]interface{}{
-						"destination": map[string]interface{}{
-							"host": service,
-							"port": map[string]interface{}{
-								"number": int64(servicePort),
-							},
-						},
-					},
-				},
-				"timeout": timeout,
-			},
-		},
+		"http": append(publicHTTPRoutes(viewer, service), mainRoute),
 	}
 
 	if err := ctrl.SetControllerReference(viewer, virtualService, r.Scheme); err != nil {
 		return err
 	}
+
+	r.deleteLegacyPublicVirtualServices(ctx, log, viewer)
 
 	if createVirtualService {
 		log.Info("Creating Virtual Service")
@@ -489,7 +491,89 @@ func (r *PVCViewerReconciler) generateAffinity(ctx context.Context, log logr.Log
 	return affinity, nil
 }
 
-// reconcilePublicShareResources creates and manages public share resources when Networking is configured
+// publicPaths are the filebrowser paths that work without a Kubeflow login:
+// the share page, its static assets and the API the share page calls.
+var publicPaths = []struct {
+	kind    string // used in route and resource names
+	subPath string // path below the viewer prefix
+}{
+	{"share", "share/"},
+	{"static", "static/"},
+	{"api-public", "api/public/"},
+}
+
+// viewerPrefix is the gateway path prefix of a viewer, e.g. /pvcviewers/ns/name/
+func viewerPrefix(viewer *kubefloworgv1alpha1.PVCViewer) string {
+	return fmt.Sprintf("%s/%s/%s/", viewer.Spec.Networking.BasePrefix, viewer.Namespace, viewer.Name)
+}
+
+// publicRouteName is the VirtualService route name the bypass EnvoyFilter matches on
+func publicRouteName(viewer *kubefloworgv1alpha1.PVCViewer, kind string) string {
+	return fmt.Sprintf("pvcviewer-%s-%s-%s-public", viewer.Namespace, viewer.Name, kind)
+}
+
+// publicHTTPRoutes returns one route per public path. They go in front of the
+// main route in the same VirtualService, because Istio orders routes from
+// different VirtualServices by creation time and the main prefix matches them too.
+func publicHTTPRoutes(viewer *kubefloworgv1alpha1.PVCViewer, service string) []interface{} {
+	routes := []interface{}{}
+	for _, p := range publicPaths {
+		routes = append(routes, map[string]interface{}{
+			"name": publicRouteName(viewer, p.kind),
+			"match": []interface{}{
+				map[string]interface{}{
+					"uri": map[string]interface{}{
+						"prefix": viewerPrefix(viewer) + p.subPath,
+					},
+				},
+			},
+			"route": []interface{}{
+				map[string]interface{}{
+					"destination": map[string]interface{}{
+						"host": service,
+						"port": map[string]interface{}{
+							"number": int64(servicePort),
+						},
+					},
+				},
+			},
+		})
+	}
+	return routes
+}
+
+// deleteLegacyPublicVirtualServices removes the separate share/static
+// VirtualServices older versions created; their routes now live in the main one.
+// Failures are only logged so the main VirtualService is still reconciled.
+func (r *PVCViewerReconciler) deleteLegacyPublicVirtualServices(
+	ctx context.Context,
+	log logr.Logger,
+	viewer *kubefloworgv1alpha1.PVCViewer,
+) {
+	for _, kind := range []string{"share", "static"} {
+		vs := &unstructured.Unstructured{}
+		vs.SetAPIVersion("networking.istio.io/v1beta1")
+		vs.SetKind("VirtualService")
+		name := fmt.Sprintf("pvcviewer-%s-%s", kind, viewer.Name)
+		if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: viewer.Namespace}, vs); err != nil {
+			if !apierrs.IsNotFound(err) {
+				log.Error(err, "Failed to get legacy VirtualService", "name", name)
+			}
+			continue
+		}
+		// The name could belong to another viewer's main VirtualService
+		if !metav1.IsControlledBy(vs, viewer) {
+			continue
+		}
+		log.Info("Deleting legacy VirtualService", "name", name)
+		if err := r.Delete(ctx, vs); err != nil && !apierrs.IsNotFound(err) {
+			log.Error(err, "Failed to delete legacy VirtualService", "name", name)
+		}
+	}
+}
+
+// reconcilePublicShareResources lets the public paths through the gateway and
+// the viewer's sidecar without a login
 func (r *PVCViewerReconciler) reconcilePublicShareResources(
 	ctx context.Context,
 	log logr.Logger,
@@ -502,191 +586,43 @@ func (r *PVCViewerReconciler) reconcilePublicShareResources(
 		return nil
 	}
 
-	// Reconcile each resource
-	if err := r.reconcileShareVirtualService(ctx, log, viewer, commonLabels); err != nil {
-		return fmt.Errorf("failed to reconcile share VirtualService: %w", err)
+	for _, p := range publicPaths {
+		if err := r.reconcileBypassEnvoyFilter(ctx, log, viewer, p.kind); err != nil {
+			return fmt.Errorf("failed to reconcile %s EnvoyFilter: %w", p.kind, err)
+		}
+		if err := r.reconcilePublicAuthPolicyGateway(ctx, log, viewer, p.kind, p.subPath); err != nil {
+			return fmt.Errorf("failed to reconcile %s AuthorizationPolicy (Gateway): %w", p.kind, err)
+		}
+		if err := r.reconcilePublicAuthPolicyBackend(ctx, log, viewer, commonLabels, p.kind, p.subPath); err != nil {
+			return fmt.Errorf("failed to reconcile %s AuthorizationPolicy (Backend): %w", p.kind, err)
+		}
 	}
-
-	if err := r.reconcileStaticVirtualService(ctx, log, viewer, commonLabels); err != nil {
-		return fmt.Errorf("failed to reconcile static VirtualService: %w", err)
-	}
-
-	if err := r.reconcileShareEnvoyFilter(ctx, log, viewer); err != nil {
-		return fmt.Errorf("failed to reconcile share EnvoyFilter: %w", err)
-	}
-
-	if err := r.reconcileStaticEnvoyFilter(ctx, log, viewer); err != nil {
-		return fmt.Errorf("failed to reconcile static EnvoyFilter: %w", err)
-	}
-
-	if err := r.reconcileShareAuthPolicyGateway(ctx, log, viewer); err != nil {
-		return fmt.Errorf("failed to reconcile share AuthorizationPolicy (Gateway): %w", err)
-	}
-
-	if err := r.reconcileStaticAuthPolicyGateway(ctx, log, viewer); err != nil {
-		return fmt.Errorf("failed to reconcile static AuthorizationPolicy (Gateway): %w", err)
-	}
-
-	if err := r.reconcileShareAuthPolicyBackend(ctx, log, viewer, commonLabels); err != nil {
-		return fmt.Errorf("failed to reconcile share AuthorizationPolicy (Backend): %w", err)
-	}
-
-	if err := r.reconcileStaticAuthPolicyBackend(ctx, log, viewer, commonLabels); err != nil {
-		return fmt.Errorf("failed to reconcile static AuthorizationPolicy (Backend): %w", err)
-	}
-
 	return nil
 }
 
-// reconcileShareVirtualService creates or updates the VirtualService for public share access
-func (r *PVCViewerReconciler) reconcileShareVirtualService(
-	ctx context.Context,
-	log logr.Logger,
-	viewer *kubefloworgv1alpha1.PVCViewer,
-	commonLabels map[string]string,
-) error {
-	vsName := fmt.Sprintf("pvcviewer-share-%s", viewer.Name)
-	routeName := fmt.Sprintf("pvcviewer-%s-%s-share-public", viewer.Namespace, viewer.Name)
-	sharePath := fmt.Sprintf("%s/%s/%s/share/",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-
-	// Get the istio gateway from the environment variable or use the default
-	istioGateway := os.Getenv(istioGatewayEnvKey)
-	if istioGateway == "" {
-		istioGateway = defaultIstioGateway
-	}
-
-	vs := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "networking.istio.io/v1beta1",
-			"kind":       "VirtualService",
-			"metadata": map[string]interface{}{
-				"name":      vsName,
-				"namespace": viewer.Namespace,
-				"labels":    commonLabels,
-			},
-			"spec": map[string]interface{}{
-				"hosts":    []string{"*"},
-				"gateways": []string{istioGateway},
-				"http": []interface{}{
-					map[string]interface{}{
-						"name": routeName,
-						"match": []interface{}{
-							map[string]interface{}{
-								"uri": map[string]interface{}{
-									"prefix": sharePath,
-								},
-							},
-						},
-						"route": []interface{}{
-							map[string]interface{}{
-								"destination": map[string]interface{}{
-									"host": fmt.Sprintf("%s%s.%s.svc.cluster.local",
-										resourcePrefix, viewer.Name, viewer.Namespace),
-									"port": map[string]interface{}{
-										"number": int64(servicePort),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if err := ctrl.SetControllerReference(viewer, vs, r.Scheme); err != nil {
-		return err
-	}
-
-	return r.createOrUpdateUnstructured(ctx, log, vs, "Share VirtualService")
+func bypassEnvoyFilterName(viewer *kubefloworgv1alpha1.PVCViewer, kind string) string {
+	return fmt.Sprintf("bypass-auth-pvcviewer-%s-%s-%s", kind, viewer.Namespace, viewer.Name)
 }
 
-// reconcileStaticVirtualService creates or updates the VirtualService for public static access
-func (r *PVCViewerReconciler) reconcileStaticVirtualService(
-	ctx context.Context,
-	log logr.Logger,
-	viewer *kubefloworgv1alpha1.PVCViewer,
-	commonLabels map[string]string,
-) error {
-	vsName := fmt.Sprintf("pvcviewer-static-%s", viewer.Name)
-	routeName := fmt.Sprintf("pvcviewer-%s-%s-static-public", viewer.Namespace, viewer.Name)
-	staticPath := fmt.Sprintf("%s/%s/%s/static/",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-
-	// Get the istio gateway from the environment variable or use the default
-	istioGateway := os.Getenv(istioGatewayEnvKey)
-	if istioGateway == "" {
-		istioGateway = defaultIstioGateway
-	}
-
-	vs := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "networking.istio.io/v1beta1",
-			"kind":       "VirtualService",
-			"metadata": map[string]interface{}{
-				"name":      vsName,
-				"namespace": viewer.Namespace,
-				"labels":    commonLabels,
-			},
-			"spec": map[string]interface{}{
-				"hosts":    []string{"*"},
-				"gateways": []string{istioGateway},
-				"http": []interface{}{
-					map[string]interface{}{
-						"name": routeName,
-						"match": []interface{}{
-							map[string]interface{}{
-								"uri": map[string]interface{}{
-									"prefix": staticPath,
-								},
-							},
-						},
-						"route": []interface{}{
-							map[string]interface{}{
-								"destination": map[string]interface{}{
-									"host": fmt.Sprintf("%s%s.%s.svc.cluster.local",
-										resourcePrefix, viewer.Name, viewer.Namespace),
-									"port": map[string]interface{}{
-										"number": int64(servicePort),
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if err := ctrl.SetControllerReference(viewer, vs, r.Scheme); err != nil {
-		return err
-	}
-
-	return r.createOrUpdateUnstructured(ctx, log, vs, "Static VirtualService")
+func gatewayAuthPolicyName(viewer *kubefloworgv1alpha1.PVCViewer, kind string) string {
+	return fmt.Sprintf("allow-pvcviewer-%s-%s-%s-gw", kind, viewer.Namespace, viewer.Name)
 }
 
-// reconcileShareEnvoyFilter creates or updates the EnvoyFilter to bypass authentication
-func (r *PVCViewerReconciler) reconcileShareEnvoyFilter(
+// reconcileBypassEnvoyFilter turns off ext_authz on the gateway for one public route
+func (r *PVCViewerReconciler) reconcileBypassEnvoyFilter(
 	ctx context.Context,
 	log logr.Logger,
 	viewer *kubefloworgv1alpha1.PVCViewer,
+	kind string,
 ) error {
-	efName := fmt.Sprintf("bypass-auth-pvcviewer-share-%s-%s",
-		viewer.Namespace, viewer.Name)
-	routeName := fmt.Sprintf("pvcviewer-%s-%s-share-public",
-		viewer.Namespace, viewer.Name)
+	routeName := publicRouteName(viewer, kind)
 
 	ef := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "networking.istio.io/v1alpha3",
 			"kind":       "EnvoyFilter",
 			"metadata": map[string]interface{}{
-				"name":      efName,
+				"name":      bypassEnvoyFilterName(viewer, kind),
 				"namespace": "istio-system",
 				"labels": map[string]string{
 					pvcviewerNameLabelKey:      viewer.Name,
@@ -710,50 +646,7 @@ func (r *PVCViewerReconciler) reconcileShareEnvoyFilter(
 	}
 
 	// Note: EnvoyFilter in istio-system cannot use cross-namespace OwnerReference
-	return r.createOrUpdateUnstructured(ctx, log, ef, "Share EnvoyFilter")
-}
-
-// reconcileStaticEnvoyFilter creates or updates the EnvoyFilter to bypass authentication for static content
-func (r *PVCViewerReconciler) reconcileStaticEnvoyFilter(
-	ctx context.Context,
-	log logr.Logger,
-	viewer *kubefloworgv1alpha1.PVCViewer,
-) error {
-	efName := fmt.Sprintf("bypass-auth-pvcviewer-static-%s-%s",
-		viewer.Namespace, viewer.Name)
-	routeName := fmt.Sprintf("pvcviewer-%s-%s-static-public",
-		viewer.Namespace, viewer.Name)
-
-	ef := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "networking.istio.io/v1alpha3",
-			"kind":       "EnvoyFilter",
-			"metadata": map[string]interface{}{
-				"name":      efName,
-				"namespace": "istio-system",
-				"labels": map[string]string{
-					pvcviewerNameLabelKey:      viewer.Name,
-					pvcviewerNamespaceLabelKey: viewer.Namespace,
-				},
-			},
-			"spec": map[string]interface{}{
-				"workloadSelector": map[string]interface{}{
-					"labels": map[string]interface{}{
-						"istio": "ingressgateway",
-					},
-				},
-				"configPatches": []interface{}{
-					// HTTP port 8080
-					createEnvoyFilterPatch(routeName, "*:8080"),
-					// HTTPS port 443
-					createEnvoyFilterPatch(routeName, "*:443"),
-				},
-			},
-		},
-	}
-
-	// Note: EnvoyFilter in istio-system cannot use cross-namespace OwnerReference
-	return r.createOrUpdateUnstructured(ctx, log, ef, "Static EnvoyFilter")
+	return r.createOrUpdateUnstructured(ctx, log, ef, kind+" EnvoyFilter")
 }
 
 // createEnvoyFilterPatch creates a config patch for EnvoyFilter
@@ -785,25 +678,20 @@ func createEnvoyFilterPatch(routeName, vhostName string) map[string]interface{} 
 	}
 }
 
-// reconcileShareAuthPolicyGateway creates or updates the Gateway AuthorizationPolicy
-func (r *PVCViewerReconciler) reconcileShareAuthPolicyGateway(
+// reconcilePublicAuthPolicyGateway allows one public path on the ingress gateway
+func (r *PVCViewerReconciler) reconcilePublicAuthPolicyGateway(
 	ctx context.Context,
 	log logr.Logger,
 	viewer *kubefloworgv1alpha1.PVCViewer,
+	kind string,
+	subPath string,
 ) error {
-	apName := fmt.Sprintf("allow-pvcviewer-share-%s-%s-gw",
-		viewer.Namespace, viewer.Name)
-	sharePath := fmt.Sprintf("%s/%s/%s/share/*",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-
 	ap := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "security.istio.io/v1",
 			"kind":       "AuthorizationPolicy",
 			"metadata": map[string]interface{}{
-				"name":      apName,
+				"name":      gatewayAuthPolicyName(viewer, kind),
 				"namespace": "istio-system",
 				"labels": map[string]string{
 					pvcviewerNameLabelKey:      viewer.Name,
@@ -822,7 +710,7 @@ func (r *PVCViewerReconciler) reconcileShareAuthPolicyGateway(
 						"to": []interface{}{
 							map[string]interface{}{
 								"operation": map[string]interface{}{
-									"paths": []string{sharePath},
+									"paths": []string{viewerPrefix(viewer) + subPath + "*"},
 								},
 							},
 						},
@@ -832,84 +720,32 @@ func (r *PVCViewerReconciler) reconcileShareAuthPolicyGateway(
 		},
 	}
 
-	return r.createOrUpdateUnstructured(ctx, log, ap, "Share AuthorizationPolicy (Gateway)")
+	return r.createOrUpdateUnstructured(ctx, log, ap, kind+" AuthorizationPolicy (Gateway)")
 }
 
-// reconcileStaticAuthPolicyGateway creates or updates the Gateway AuthorizationPolicy for static content
-func (r *PVCViewerReconciler) reconcileStaticAuthPolicyGateway(
-	ctx context.Context,
-	log logr.Logger,
-	viewer *kubefloworgv1alpha1.PVCViewer,
-) error {
-	apName := fmt.Sprintf("allow-pvcviewer-static-%s-%s-gw",
-		viewer.Namespace, viewer.Name)
-	staticPath := fmt.Sprintf("%s/%s/%s/static/*",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-
-	ap := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "security.istio.io/v1",
-			"kind":       "AuthorizationPolicy",
-			"metadata": map[string]interface{}{
-				"name":      apName,
-				"namespace": "istio-system",
-				"labels": map[string]string{
-					pvcviewerNameLabelKey:      viewer.Name,
-					pvcviewerNamespaceLabelKey: viewer.Namespace,
-				},
-			},
-			"spec": map[string]interface{}{
-				"selector": map[string]interface{}{
-					"matchLabels": map[string]interface{}{
-						"istio": "ingressgateway",
-					},
-				},
-				"action": "ALLOW",
-				"rules": []interface{}{
-					map[string]interface{}{
-						"to": []interface{}{
-							map[string]interface{}{
-								"operation": map[string]interface{}{
-									"paths": []string{staticPath},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	return r.createOrUpdateUnstructured(ctx, log, ap, "Static AuthorizationPolicy (Gateway)")
-}
-
-// reconcileShareAuthPolicyBackend creates or updates the Backend AuthorizationPolicy
-func (r *PVCViewerReconciler) reconcileShareAuthPolicyBackend(
+// reconcilePublicAuthPolicyBackend allows read-only requests on one public path
+// in the viewer's sidecar, which otherwise only accepts logged-in users
+func (r *PVCViewerReconciler) reconcilePublicAuthPolicyBackend(
 	ctx context.Context,
 	log logr.Logger,
 	viewer *kubefloworgv1alpha1.PVCViewer,
 	commonLabels map[string]string,
+	kind string,
+	subPath string,
 ) error {
-	apName := fmt.Sprintf("allow-pvcviewer-share-%s-inbound", viewer.Name)
-
 	// Fixed allowed HTTP methods (read-only operations)
 	methods := []string{"GET", "HEAD", "OPTIONS"}
 
 	// Path configuration: need to match both external and internal paths
-	externalPath := fmt.Sprintf("%s/%s/%s/share/*",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-	internalPath := "/share/*"
+	externalPath := viewerPrefix(viewer) + subPath + "*"
+	internalPath := "/" + subPath + "*"
 
 	ap := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "security.istio.io/v1",
 			"kind":       "AuthorizationPolicy",
 			"metadata": map[string]interface{}{
-				"name":      apName,
+				"name":      fmt.Sprintf("allow-pvcviewer-%s-%s-inbound", kind, viewer.Name),
 				"namespace": viewer.Namespace,
 				"labels":    commonLabels,
 			},
@@ -940,65 +776,7 @@ func (r *PVCViewerReconciler) reconcileShareAuthPolicyBackend(
 		return err
 	}
 
-	return r.createOrUpdateUnstructured(ctx, log, ap, "Share AuthorizationPolicy (Backend)")
-}
-
-// reconcileStaticAuthPolicyBackend creates or updates the Backend AuthorizationPolicy for static content
-func (r *PVCViewerReconciler) reconcileStaticAuthPolicyBackend(
-	ctx context.Context,
-	log logr.Logger,
-	viewer *kubefloworgv1alpha1.PVCViewer,
-	commonLabels map[string]string,
-) error {
-	apName := fmt.Sprintf("allow-pvcviewer-static-%s-inbound", viewer.Name)
-
-	// Fixed allowed HTTP methods (read-only operations)
-	methods := []string{"GET", "HEAD", "OPTIONS"}
-
-	// Path configuration: need to match both external and internal paths
-	externalPath := fmt.Sprintf("%s/%s/%s/static/*",
-		viewer.Spec.Networking.BasePrefix,
-		viewer.Namespace,
-		viewer.Name)
-	internalPath := "/static/*"
-
-	ap := &unstructured.Unstructured{
-		Object: map[string]interface{}{
-			"apiVersion": "security.istio.io/v1",
-			"kind":       "AuthorizationPolicy",
-			"metadata": map[string]interface{}{
-				"name":      apName,
-				"namespace": viewer.Namespace,
-				"labels":    commonLabels,
-			},
-			"spec": map[string]interface{}{
-				"selector": map[string]interface{}{
-					"matchLabels": map[string]interface{}{
-						instanceLabelKey: resourcePrefix + viewer.Name,
-					},
-				},
-				"action": "ALLOW",
-				"rules": []interface{}{
-					map[string]interface{}{
-						"to": []interface{}{
-							map[string]interface{}{
-								"operation": map[string]interface{}{
-									"methods": methods,
-									"paths":   []string{externalPath, internalPath},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
-
-	if err := ctrl.SetControllerReference(viewer, ap, r.Scheme); err != nil {
-		return err
-	}
-
-	return r.createOrUpdateUnstructured(ctx, log, ap, "Static AuthorizationPolicy (Backend)")
+	return r.createOrUpdateUnstructured(ctx, log, ap, kind+" AuthorizationPolicy (Backend)")
 }
 
 // createOrUpdateUnstructured creates or updates an unstructured resource
@@ -1034,62 +812,32 @@ func (r *PVCViewerReconciler) createOrUpdateUnstructured(
 	return r.Update(ctx, obj)
 }
 
-// cleanupIstioSystemResources removes public share and static resources from istio-system namespace
+// cleanupIstioSystemResources removes the public path resources from istio-system namespace
 func (r *PVCViewerReconciler) cleanupIstioSystemResources(
 	ctx context.Context,
 	log logr.Logger,
 	viewer *kubefloworgv1alpha1.PVCViewer,
 ) error {
-	// Delete Share EnvoyFilter
-	shareEfName := fmt.Sprintf("bypass-auth-pvcviewer-share-%s-%s",
-		viewer.Namespace, viewer.Name)
-	shareEf := &unstructured.Unstructured{}
-	shareEf.SetAPIVersion("networking.istio.io/v1alpha3")
-	shareEf.SetKind("EnvoyFilter")
-	shareEf.SetName(shareEfName)
-	shareEf.SetNamespace("istio-system")
-	if err := r.Delete(ctx, shareEf); err != nil && !apierrs.IsNotFound(err) {
-		log.Error(err, "Failed to delete Share EnvoyFilter", "name", shareEfName)
-		return err
-	}
+	for _, p := range publicPaths {
+		ef := &unstructured.Unstructured{}
+		ef.SetAPIVersion("networking.istio.io/v1alpha3")
+		ef.SetKind("EnvoyFilter")
+		ef.SetName(bypassEnvoyFilterName(viewer, p.kind))
+		ef.SetNamespace("istio-system")
+		if err := r.Delete(ctx, ef); err != nil && !apierrs.IsNotFound(err) {
+			log.Error(err, "Failed to delete EnvoyFilter", "name", ef.GetName())
+			return err
+		}
 
-	// Delete Static EnvoyFilter
-	staticEfName := fmt.Sprintf("bypass-auth-pvcviewer-static-%s-%s",
-		viewer.Namespace, viewer.Name)
-	staticEf := &unstructured.Unstructured{}
-	staticEf.SetAPIVersion("networking.istio.io/v1alpha3")
-	staticEf.SetKind("EnvoyFilter")
-	staticEf.SetName(staticEfName)
-	staticEf.SetNamespace("istio-system")
-	if err := r.Delete(ctx, staticEf); err != nil && !apierrs.IsNotFound(err) {
-		log.Error(err, "Failed to delete Static EnvoyFilter", "name", staticEfName)
-		return err
-	}
-
-	// Delete Share Gateway AuthorizationPolicy
-	shareApName := fmt.Sprintf("allow-pvcviewer-share-%s-%s-gw",
-		viewer.Namespace, viewer.Name)
-	shareAp := &unstructured.Unstructured{}
-	shareAp.SetAPIVersion("security.istio.io/v1")
-	shareAp.SetKind("AuthorizationPolicy")
-	shareAp.SetName(shareApName)
-	shareAp.SetNamespace("istio-system")
-	if err := r.Delete(ctx, shareAp); err != nil && !apierrs.IsNotFound(err) {
-		log.Error(err, "Failed to delete Share AuthorizationPolicy (Gateway)", "name", shareApName)
-		return err
-	}
-
-	// Delete Static Gateway AuthorizationPolicy
-	staticApName := fmt.Sprintf("allow-pvcviewer-static-%s-%s-gw",
-		viewer.Namespace, viewer.Name)
-	staticAp := &unstructured.Unstructured{}
-	staticAp.SetAPIVersion("security.istio.io/v1")
-	staticAp.SetKind("AuthorizationPolicy")
-	staticAp.SetName(staticApName)
-	staticAp.SetNamespace("istio-system")
-	if err := r.Delete(ctx, staticAp); err != nil && !apierrs.IsNotFound(err) {
-		log.Error(err, "Failed to delete Static AuthorizationPolicy (Gateway)", "name", staticApName)
-		return err
+		ap := &unstructured.Unstructured{}
+		ap.SetAPIVersion("security.istio.io/v1")
+		ap.SetKind("AuthorizationPolicy")
+		ap.SetName(gatewayAuthPolicyName(viewer, p.kind))
+		ap.SetNamespace("istio-system")
+		if err := r.Delete(ctx, ap); err != nil && !apierrs.IsNotFound(err) {
+			log.Error(err, "Failed to delete AuthorizationPolicy (Gateway)", "name", ap.GetName())
+			return err
+		}
 	}
 
 	log.Info("Successfully cleaned up istio-system resources")
