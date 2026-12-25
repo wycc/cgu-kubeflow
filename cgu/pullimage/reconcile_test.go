@@ -1082,7 +1082,7 @@ func TestSucceededJobRecreatedWhenNeeded(t *testing.T) {
 func TestClockAheadNodeEventuallyStable(t *testing.T) {
 	now := time.Now()
 	n := mkNode("clock-ahead", corev1.ConditionTrue, now.Add(8*time.Hour), false)
-	defer eligibleSince.Delete(n.Name)
+	defer aheadReady.Delete(n.Name)
 	if got := stableWait(n, now); got != nodeStableFor {
 		t.Errorf("first sight: wait=%s, want %s", got, nodeStableFor)
 	}
@@ -1225,5 +1225,184 @@ func TestBlankImagesIgnored(t *testing.T) {
 	mustReconcile(t, cs)
 	if c := jobActions(cs); c.creates != len(eligibleNodes) {
 		t.Errorf("creates=%d, want %d", c.creates, len(eligibleNodes))
+	}
+}
+
+// ---------- v2.3: 低嚴重度修正（B1–B5） ----------
+
+func updateConfigMap(t *testing.T, cs *fake.Clientset, images ...string) {
+	t.Helper()
+	if err := cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("configmaps"), mkConfigMap(cmName, images...), deploymentNS); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// B1：映像移除時紀錄已清掉，隨後的 Job 刪除事件不可把成功紀錄寫回去，否則加回來時不會重新拉。
+func TestDeleteEventDoesNotRestoreForgottenResult(t *testing.T) {
+	j := completeJob(imgTF, "hs5800-1", time.Now().Add(-time.Minute))
+	j.UID = "done"
+	cs := newCluster(testImages, j)
+	mustReconcile(t, cs)
+	updateConfigMap(t, cs, imgRD, imgTorch)
+	cs.ClearActions()
+	mustReconcile(t, cs)
+	if c := jobActions(cs); !contains(c.deleted, j.Name) {
+		t.Fatalf("job of removed image not deleted: %v", c.deleted)
+	}
+	if reason := noteJobDeleted(j); reason != "" { // informer 送來刪除事件
+		t.Errorf("finished job must not trigger reconcile, got %q", reason)
+	}
+	updateConfigMap(t, cs, testImages...)
+	cs.ClearActions()
+	mustReconcile(t, cs)
+	if !created(cs, j.Name) {
+		t.Error("image added back must be pulled again")
+	}
+}
+
+// 刪除事件的其他情況不受影響：未完成要補建；結束事件漏接時，仍從刪除事件補記失敗。
+func TestDeleteEventOtherCases(t *testing.T) {
+	newCluster(testImages)
+	running := managedJob(imgTF, "hs5800-1")
+	if noteJobDeleted(running) == "" {
+		t.Error("unfinished job deleted: must reconcile")
+	}
+	f := failedJob(imgTF, "hs5800-1", time.Now())
+	f.UID = "f"
+	recordStart(f, imgTF, "hs5800-1", time.Now().Add(-time.Minute))
+	if noteJobDeleted(f) == "" || lastResult(f.Name, imgTF).failures != 1 {
+		t.Error("failure first seen in the delete event must be recorded")
+	}
+	if noteJobDeleted(f) != "" || lastResult(f.Name, imgTF).failures != 1 {
+		t.Error("the same failure must be counted once")
+	}
+}
+
+// B2：定期檢查時剛完成的 Job 還在：不刪它，但 TTL 刪除後要補做這次檢查，而且只補一次。
+func TestRecheckAfterTTLForRecentlyCompletedJob(t *testing.T) {
+	j := completeJob(imgTF, "hs5800-1", time.Now().Add(-2*time.Minute))
+	j.UID = "done"
+	cs := newCluster([]string{imgTF}, j)
+	if requeue, err := reconcileJobs(cs); err != nil || requeue != 0 {
+		t.Fatalf("no recheck pending: requeue=%s err=%v, want 0", requeue, err)
+	}
+	markRecheck(time.Now())
+	cs.ClearActions()
+	requeue, err := reconcileJobs(cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := jobActions(cs); c.deletes != 0 || c.creates != 0 {
+		t.Errorf("existing jobs must be left alone: %+v", c)
+	}
+	if requeue < 8*time.Minute || requeue > 11*time.Minute {
+		t.Errorf("requeue=%s, want about the TTL (10m)", requeue)
+	}
+	deleteJob(t, cs, j.Name)
+	mustReconcile(t, cs)
+	if c := jobActions(cs); c.creates != 1 || !created(cs, j.Name) {
+		t.Errorf("want only %s verified again, got %v", j.Name, c.createdNames)
+	}
+}
+
+// B3：controller-manager 時鐘快 5 分鐘：失敗不可多等，之後的節點恢復要算數，同一個 Job 只計一次。
+func TestFutureFailureTimeCapped(t *testing.T) {
+	newCluster(testImages)
+	n := mkNode("cm-ahead", corev1.ConditionTrue, longAgo, false)
+	defer eligibleSince.Delete(n.Name)
+	f := failedJob(imgTF, n.Name, time.Now().Add(5*time.Minute))
+	f.UID = "f"
+	recordStart(f, imgTF, n.Name, time.Now().Add(-time.Minute))
+	if !recordResult(f) {
+		t.Fatal("failure not recorded")
+	}
+	if wait := failedRetryWait(lastResult(f.Name, imgTF), time.Now()); !near(wait, minFailedJobRetry) {
+		t.Errorf("wait=%s, want ~%s", wait, minFailedJobRetry)
+	}
+	time.Sleep(time.Millisecond)
+	recovered := time.Now()
+	eligibleSince.Store(n.Name, recovered)
+	time.Sleep(time.Millisecond)
+	if recordResult(f) || lastResult(f.Name, imgTF).failures != 1 {
+		t.Error("the same failed job must be counted once")
+	}
+	resetFailures(f.Name, n, time.Now())
+	if res := lastResult(f.Name, imgTF); res.failures != 0 {
+		t.Errorf("node recovered after the failure: must retry at once, got %+v", res)
+	}
+}
+
+// B3：成功時間在未來時，不可蓋掉之後的定期檢查與節點恢復；再次看到同一個 Job 也一樣。
+func TestFutureSuccessTimeCapped(t *testing.T) {
+	newCluster(testImages)
+	n := mkNode("cm-ahead", corev1.ConditionTrue, longAgo, false)
+	defer eligibleSince.Delete(n.Name)
+	c := completeJob(imgTF, n.Name, time.Now().Add(5*time.Minute))
+	c.UID = "c"
+	recordResult(c)
+	time.Sleep(time.Millisecond)
+	markRecheck(time.Now())
+	eligibleSince.Store(n.Name, time.Now())
+	time.Sleep(time.Millisecond)
+	recordResult(c)
+	res := lastResult(c.Name, imgTF)
+	if !recheckNeeded(res) {
+		t.Error("periodic check after the success was lost")
+	}
+	if alreadyPulled(res, n, time.Now()) {
+		t.Error("node recovery after the success was lost")
+	}
+}
+
+// B4：kubelet 時鐘快 5 分鐘：本機時間追上 Ready 時間後，不可再當成剛恢復一次。
+func TestClockAheadNodeNotRecoveredTwice(t *testing.T) {
+	now := time.Now()
+	n := mkNode("clock-ahead-2", corev1.ConditionTrue, now.Add(5*time.Minute), false)
+	defer aheadReady.Delete(n.Name)
+	if got := stableWait(n, now); got != nodeStableFor {
+		t.Fatalf("first sight: wait=%s, want %s", got, nodeStableFor)
+	}
+	res := pullResult{succeededAt: now.Add(2 * time.Minute)}
+	for _, d := range []time.Duration{2 * time.Minute, 5*time.Minute + time.Second, 10 * time.Minute} {
+		if got := stableWait(n, now.Add(d)); got != 0 {
+			t.Errorf("after %s: wait=%s, want 0", d, got)
+		}
+		if !alreadyPulled(res, n, now.Add(d)) {
+			t.Errorf("after %s: earlier success no longer counts", d)
+		}
+	}
+	// 真的又掉線再恢復（Ready 時間變了）：仍要重新等待並重新確認
+	again := mkNode(n.Name, corev1.ConditionTrue, now.Add(25*time.Minute), false)
+	at := now.Add(20 * time.Minute)
+	if got := stableWait(again, at); got != nodeStableFor {
+		t.Errorf("new Ready transition: wait=%s, want %s", got, nodeStableFor)
+	}
+	if alreadyPulled(res, again, at) {
+		t.Error("new Ready transition: earlier success must be verified again")
+	}
+}
+
+// B5：某個 Job 一直建立失敗時，剛恢復的節點仍在穩定後就補建，不必等錯誤退避（最長 10 分鐘）。
+func TestErrorDoesNotDelayShorterRequeue(t *testing.T) {
+	cs := newCluster(testImages, mkNode("newnode", corev1.ConditionTrue, time.Now(), false))
+	bad := generateJobName(imgRD, "hs5800-1")
+	cs.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.CreateAction).GetObject().(*batchv1.Job).Name == bad {
+			return true, nil, errors.New("quota")
+		}
+		return false, nil, nil
+	})
+	requeue, err := reconcileJobs(cs)
+	if err == nil || requeue == 0 {
+		t.Fatalf("want both an error and a requeue, got %v %s", err, requeue)
+	}
+	if got := errorRetryDelay(maxRetryDelay, requeue); got != requeue {
+		t.Errorf("delay=%s, want %s", got, requeue)
+	}
+	if got := errorRetryDelay(minRetryDelay, requeue); got != minRetryDelay {
+		t.Errorf("delay=%s, want %s", got, minRetryDelay)
+	}
+	if got := errorRetryDelay(maxRetryDelay, 0); got != maxRetryDelay {
+		t.Errorf("no requeue: delay=%s, want %s", got, maxRetryDelay)
 	}
 }

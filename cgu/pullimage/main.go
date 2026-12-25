@@ -60,11 +60,16 @@ var (
 	// 用來判斷失敗的 Job 是不是在節點恢復之前失敗的。
 	eligibleSince sync.Map // node name -> time.Time
 
+	// kubelet 時鐘偏快的節點：記住未來的 Ready 時間，以及本機第一次看到它的時間。
+	aheadReady sync.Map // node name -> readySeen
+
 	// 失敗的 Job 第一次隔多久重試，之後每次加倍，上限 maxFailedJobRetry。
 	// 節點剛恢復、舊 pod 還佔滿名額（Too many pods）或大映像來不及拉完時，不必等到定期檢查。
 	// FAILED_JOB_RETRY 至少 1 分鐘，避免設成 0 時不斷重建。
 	minFailedJobRetry = max(envDuration("FAILED_JOB_RETRY", 10*time.Minute), time.Minute)
 	maxFailedJobRetry = 2 * time.Hour
+	// Job 結束多久後由 TTL 刪除
+	finishedJobTTL = 10 * time.Minute
 
 	// 每個 Job 名稱（映像＋節點）最近的結果。只放在記憶體，重啟後最多多跑一輪已存在的映像。
 	results   = map[string]*pullResult{}
@@ -114,6 +119,7 @@ type pullResult struct {
 	failures    int       // 連續失敗次數
 	startedAt   time.Time // 最近一次由本程式建立 Job 的時間（本機時鐘）
 	startedUID  types.UID // 該 Job 的 UID
+	finishedUID types.UID // 最近一個已記下結果的 Job 的 UID，同一個 Job 只記一次
 }
 
 // recordResult：記下已結束的 Job 的結果；執行中或不是本程式建立的 Job 不處理。回傳是否為新的失敗。
@@ -133,6 +139,14 @@ func recordResult(job *batchv1.Job) (newFailure bool) {
 		res = &pullResult{image: image, node: node}
 		results[job.Name] = res
 	}
+	// 同一個 Job 會從 informer 與 reconcile 各看到幾次，只記第一次：
+	// 下面會把未來的時間改成現在，若每次都重算，失敗會重複計次，成功時間也會一直往後移。
+	if job.UID != "" {
+		if job.UID == res.finishedUID {
+			return false
+		}
+		res.finishedUID = job.UID
+	}
 	// Job 的時間由 controller-manager 寫入。它的時鐘若比本機慢，剛跑完的 Job 會看起來比節點恢復還早，
 	// 造成反覆重建；結束時間不可能早於建立時間，以本機記下的建立時間為下限。
 	if job.UID != "" && job.UID == res.startedUID {
@@ -143,6 +157,14 @@ func recordResult(job *batchv1.Job) (newFailure bool) {
 			failedAt = res.startedAt
 		}
 	}
+	// 它的時鐘若比本機快，結束時間會在未來，使重試多等，或漏掉之後的節點恢復與定期檢查；以現在為上限。
+	now := time.Now()
+	if doneAt.After(now) {
+		doneAt = now
+	}
+	if failedAt.After(now) {
+		failedAt = now
+	}
 	if !doneAt.IsZero() {
 		if doneAt.After(res.succeededAt) {
 			res.succeededAt = doneAt
@@ -152,7 +174,7 @@ func recordResult(job *batchv1.Job) (newFailure bool) {
 		}
 		return false
 	}
-	// 同一個失敗的 Job 會從 informer 與 reconcile 各看到幾次，只計一次
+	// 不比已知結果新的失敗不計
 	if !failedAt.After(res.failedAt) || failedAt.Before(res.succeededAt) {
 		return false
 	}
@@ -195,6 +217,12 @@ func lastResult(jobName, image string) pullResult {
 		return *res
 	}
 	return pullResult{}
+}
+
+func hasResult(jobName string) bool {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	return results[jobName] != nil
 }
 
 // resetFailures：節點在失敗之後才恢復，先前的失敗次數不再算數，
@@ -247,8 +275,30 @@ func alreadyPulled(res pullResult, node *corev1.Node, now time.Time) bool {
 func noteNodeUpdate(oldNode, node *corev1.Node, now time.Time) bool {
 	if !eligibleIgnoringPressure(oldNode) && eligibleIgnoringPressure(node) {
 		eligibleSince.Store(node.Name, now)
+		recoveredAt(node, now) // Ready 時間若在未來，現在就記下第一次看到的時間
 	}
 	return !nodeEligible(oldNode) && nodeEligible(node)
+}
+
+// noteJobDeleted：處理 Job 的刪除事件，回傳需要 reconcile 的原因；空字串表示不需要。
+func noteJobDeleted(job *batchv1.Job) string {
+	if !jobFinished(job) {
+		return fmt.Sprintf("Job %s 未完成就被刪除", job.Name)
+	}
+	// 沒有紀錄表示映像或節點已移除、紀錄剛被 forgetResults 清掉，不可再寫回去，否則加回來時不會重新拉。
+	if hasResult(job.Name) && recordResult(job) {
+		return fmt.Sprintf("Job %s 失敗", job.Name)
+	}
+	return ""
+}
+
+// errorRetryDelay：reconcile 有錯誤時，多久之後再跑一次。
+// 某個 Job 一直出錯時，不可拖慢其他只需短暫等待的 Job（例如剛恢復的節點），所以取較短者。
+func errorRetryDelay(retryDelay, requeue time.Duration) time.Duration {
+	if requeue > 0 && requeue < retryDelay {
+		return requeue
+	}
+	return retryDelay
 }
 
 func main() {
@@ -369,9 +419,8 @@ func main() {
 			if !ok {
 				return
 			}
-			onJob(job)
-			if !jobFinished(job) {
-				requestReconcile(fmt.Sprintf("Job %s 未完成就被刪除", job.Name))
+			if reason := noteJobDeleted(job); reason != "" {
+				requestReconcile(reason)
 			}
 		},
 	})
@@ -407,8 +456,9 @@ func main() {
 		}
 		requeue, err := reconcileJobs(clientset)
 		if err != nil {
-			log.Printf("reconcile 失敗: %v，%s 後重試", err, retryDelay)
-			requestReconcileAfter(retryDelay, "重試")
+			delay := errorRetryDelay(retryDelay, requeue)
+			log.Printf("reconcile 失敗: %v，%s 後重試", err, delay)
+			requestReconcileAfter(delay, "重試")
 			retryDelay *= 2
 			if retryDelay > maxRetryDelay {
 				retryDelay = maxRetryDelay
@@ -491,14 +541,19 @@ func stableWait(node *corev1.Node, now time.Time) time.Duration {
 	return 0
 }
 
+// readySeen：某個在未來的 Ready 時間，以及本機第一次看到它的時間。
+type readySeen struct{ ready, seen time.Time }
+
 // recoveredAt：節點最近一次恢復可用的時間（Ready 轉換或 eligibleSince 中較晚者）。
 // kubelet 時鐘偏快時 Ready 的時間會在未來，不能直接採用（否則會一直被當成剛恢復），
-// 改用本機第一次看到它的時間。
+// 改用本機第一次看到它的時間；本機時間追上之後，同一個 Ready 時間仍沿用，才不會再被當成恢復一次。
 func recoveredAt(node *corev1.Node, now time.Time) time.Time {
 	t := readySince(node)
-	if t.After(now) {
-		t = time.Time{}
-		eligibleSince.LoadOrStore(node.Name, now)
+	if v, ok := aheadReady.Load(node.Name); ok && v.(readySeen).ready.Equal(t) {
+		t = v.(readySeen).seen
+	} else if t.After(now) {
+		aheadReady.Store(node.Name, readySeen{ready: t, seen: now})
+		t = now
 	}
 	if v, ok := eligibleSince.Load(node.Name); ok {
 		if e := v.(time.Time); e.After(t) {
@@ -703,6 +758,8 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 				// 拉完之後節點又重新恢復（可能重灌過）：重新確認
 				if !alreadyPulled(res, nodeByName[t.node], now) {
 					stale, why = true, "節點恢復前完成的 Job"
+				} else if recheckNeeded(res) {
+					addRequeue(finishedJobTTL) // 定期檢查前剛完成：不刪，等 TTL 刪除後再補做這次檢查
 				}
 			case !jobFailedAt(job).IsZero():
 				// 節點已恢復或退避時間已到就刪掉重拉；否則到時再來
@@ -736,9 +793,9 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 	}
 
 	// 補建缺少的 Job
-	var activeDeadlineSeconds int64 = 900   // 15 分鐘：拉不到（例如 Pending）就讓 Job 失敗
-	var backoffLimit int32 = 0              // no retry
-	var ttlSecondsAfterFinished int32 = 600 // 結束 10 分鐘後刪除
+	var activeDeadlineSeconds int64 = 900 // 15 分鐘：拉不到（例如 Pending）就讓 Job 失敗
+	var backoffLimit int32 = 0            // no retry
+	ttlSecondsAfterFinished := int32(finishedJobTTL / time.Second)
 	created := 0
 	for jobName, t := range desired {
 		if existing[jobName] {
