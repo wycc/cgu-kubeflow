@@ -14,6 +14,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/informers"
@@ -59,6 +60,20 @@ var (
 	// 用來判斷失敗的 Job 是不是在節點恢復之前失敗的。
 	eligibleSince sync.Map // node name -> time.Time
 
+	// 失敗的 Job 第一次隔多久重試，之後每次加倍，上限 maxFailedJobRetry。
+	// 節點剛恢復、舊 pod 還佔滿名額（Too many pods）或大映像來不及拉完時，不必等到定期檢查。
+	// FAILED_JOB_RETRY 至少 1 分鐘，避免設成 0 時不斷重建。
+	minFailedJobRetry = max(envDuration("FAILED_JOB_RETRY", 10*time.Minute), time.Minute)
+	maxFailedJobRetry = 2 * time.Hour
+
+	// 每個 Job 名稱（映像＋節點）最近的結果。只放在記憶體，重啟後最多多跑一輪已存在的映像。
+	results   = map[string]*pullResult{}
+	resultsMu sync.Mutex
+
+	// 最近一次定期檢查的時間（受 resultsMu 保護）。在這之前的成功都要重新確認一次；
+	// 逐項比較，所以當時不可用的節點之後會補上，也不會因為某個 Job 一直出錯而讓其他映像重跑。
+	recheckAt time.Time
+
 	// 這些前綴的 taint 代表節點不健康或被 cordon：不容忍，且視為「不可用」
 	healthTaintPrefixes = []string{"node.kubernetes.io/", "node.cilium.io/"}
 	// 只容忍這些 key 的 taint（可用環境變數 TOLERATE_TAINT_KEYS 以逗號覆寫）；
@@ -91,6 +106,151 @@ func envList(key, def string) []string {
 	return out
 }
 
+// pullResult：某個（映像, 節點）最近一次的拉取結果。Job 結束 10 分鐘後會被 TTL 刪除，所以要另外記住。
+type pullResult struct {
+	image, node string
+	succeededAt time.Time // 最近一次成功；零值表示沒有成功過
+	failedAt    time.Time // 最近一次失敗；成功後清空
+	failures    int       // 連續失敗次數
+	startedAt   time.Time // 最近一次由本程式建立 Job 的時間（本機時鐘）
+	startedUID  types.UID // 該 Job 的 UID
+}
+
+// recordResult：記下已結束的 Job 的結果；執行中或不是本程式建立的 Job 不處理。回傳是否為新的失敗。
+func recordResult(job *batchv1.Job) (newFailure bool) {
+	if job.Labels[labelManagedBy] != managedByValue {
+		return false
+	}
+	doneAt, failedAt := jobConditionTime(job, batchv1.JobComplete), jobFailedAt(job)
+	if doneAt.IsZero() && failedAt.IsZero() {
+		return false
+	}
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	image, node := job.Annotations[annoImage], job.Labels[labelNode]
+	res := results[job.Name]
+	if res == nil || res.image != image || res.node != node {
+		res = &pullResult{image: image, node: node}
+		results[job.Name] = res
+	}
+	// Job 的時間由 controller-manager 寫入。它的時鐘若比本機慢，剛跑完的 Job 會看起來比節點恢復還早，
+	// 造成反覆重建；結束時間不可能早於建立時間，以本機記下的建立時間為下限。
+	if job.UID != "" && job.UID == res.startedUID {
+		if !doneAt.IsZero() && doneAt.Before(res.startedAt) {
+			doneAt = res.startedAt
+		}
+		if !failedAt.IsZero() && failedAt.Before(res.startedAt) {
+			failedAt = res.startedAt
+		}
+	}
+	if !doneAt.IsZero() {
+		if doneAt.After(res.succeededAt) {
+			res.succeededAt = doneAt
+		}
+		if !res.failedAt.After(doneAt) {
+			res.failedAt, res.failures = time.Time{}, 0
+		}
+		return false
+	}
+	// 同一個失敗的 Job 會從 informer 與 reconcile 各看到幾次，只計一次
+	if !failedAt.After(res.failedAt) || failedAt.Before(res.succeededAt) {
+		return false
+	}
+	res.failedAt = failedAt
+	res.failures++
+	return true
+}
+
+// recordStart：記下剛建立的 Job，供 recordResult 校正時鐘差。
+func recordStart(job *batchv1.Job, image, node string, now time.Time) {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	res := results[job.Name]
+	if res == nil || res.image != image || res.node != node {
+		res = &pullResult{image: image, node: node}
+		results[job.Name] = res
+	}
+	res.startedAt, res.startedUID = now, job.UID
+}
+
+// markRecheck：定期檢查時呼叫，讓先前成功的映像都重新確認一次。
+func markRecheck(now time.Time) {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	recheckAt = now
+}
+
+// recheckNeeded：上次成功是在最近一次定期檢查之前。
+func recheckNeeded(res pullResult) bool {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	return res.succeededAt.Before(recheckAt)
+}
+
+// lastResult：回傳某個 Job 名稱的結果複本；映像不同（雜湊撞名）視為沒有紀錄。
+func lastResult(jobName, image string) pullResult {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	if res := results[jobName]; res != nil && res.image == image {
+		return *res
+	}
+	return pullResult{}
+}
+
+// resetFailures：節點在失敗之後才恢復，先前的失敗次數不再算數，
+// 否則恢復後第一次失敗（例如舊 pod 還佔滿名額）就會等到 2 小時。
+func resetFailures(jobName string, node *corev1.Node, now time.Time) {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	if res := results[jobName]; res != nil && res.failures > 0 && recoveredAt(node, now).After(res.failedAt) {
+		res.failures = 0 // 保留 failedAt，同一個舊 Job 才不會再被計一次
+	}
+}
+
+// forgetResults：映像已不在清單或節點已不存在時清掉紀錄，之後加回來會重新拉。
+func forgetResults(imageWanted, nodeExists map[string]bool) {
+	resultsMu.Lock()
+	defer resultsMu.Unlock()
+	for name, res := range results {
+		if !imageWanted[res.image] || !nodeExists[res.node] {
+			delete(results, name)
+		}
+	}
+}
+
+// failedRetryWait：失敗的（映像, 節點）還要等多久才能重試；0 表示可以立刻重試。
+func failedRetryWait(res pullResult, now time.Time) time.Duration {
+	if res.failures == 0 {
+		return 0
+	}
+	delay := minFailedJobRetry
+	for i := 1; i < res.failures && delay < maxFailedJobRetry; i++ {
+		delay *= 2
+	}
+	if delay > maxFailedJobRetry {
+		delay = maxFailedJobRetry
+	}
+	if wait := res.failedAt.Add(delay).Sub(now); wait > 0 {
+		return wait
+	}
+	return 0
+}
+
+// alreadyPulled：已成功拉過，而且節點之後沒有重新恢復過，平常不必再建 Job（定期檢查時才重新確認）。
+// 磁碟壓力期間 kubelet 可能清掉映像，這裡刻意不馬上補拉，避免「拉滿、清掉、再拉」的循環。
+func alreadyPulled(res pullResult, node *corev1.Node, now time.Time) bool {
+	return !res.succeededAt.IsZero() && !recoveredAt(node, now).After(res.succeededAt)
+}
+
+// noteNodeUpdate：記錄節點恢復的時間，並回傳是否需要 reconcile（節點從不可用變成可用）。
+// 只是資源壓力解除不算「恢復」：失敗的 Job 照退避時間重試。
+func noteNodeUpdate(oldNode, node *corev1.Node, now time.Time) bool {
+	if !eligibleIgnoringPressure(oldNode) && eligibleIgnoringPressure(node) {
+		eligibleSince.Store(node.Name, now)
+	}
+	return !nodeEligible(oldNode) && nodeEligible(node)
+}
+
 func main() {
 	config, err := rest.InClusterConfig()
 	if err != nil {
@@ -111,8 +271,11 @@ func main() {
 			// 已經有一個待執行的 reconcile，合併
 		}
 	}
+	// 只保留一個計時器：每次 reconcile 都會重新算出最近一次需要的時間，
+	// 若每次都另開計時器，它們會各自重複排程、越積越多。
+	var retryTimer *time.Timer
 	requestReconcileAfter := func(d time.Duration, reason string) {
-		time.AfterFunc(d, func() { requestReconcile(reason) })
+		retryTimer = time.AfterFunc(d, func() { requestReconcile(reason) })
 	}
 
 	// kubeflow namespace 的 ConfigMap 與 Deployment。resync 設 0：
@@ -179,9 +342,36 @@ func main() {
 		UpdateFunc: func(oldObj, newObj interface{}) {
 			oldNode, ok1 := oldObj.(*corev1.Node)
 			node, ok2 := newObj.(*corev1.Node)
-			if ok1 && ok2 && !nodeEligible(oldNode) && nodeEligible(node) {
-				eligibleSince.Store(node.Name, time.Now())
+			if ok1 && ok2 && noteNodeUpdate(oldNode, node, time.Now()) {
 				requestReconcile(fmt.Sprintf("偵測到 node %s 恢復可用", node.Name))
+			}
+		},
+	})
+
+	// 監看自己建立的 Job：記住結果（TTL 刪除後仍知道成功或失敗），失敗時排程重試
+	jobFactory := informers.NewSharedInformerFactoryWithOptions(clientset, 0, informers.WithNamespace(pullImageNS),
+		informers.WithTweakListOptions(func(o *metav1.ListOptions) { o.LabelSelector = labelManagedBy + "=" + managedByValue }))
+	jobInformer := jobFactory.Batch().V1().Jobs().Informer()
+	onJob := func(obj interface{}) {
+		if job, ok := obj.(*batchv1.Job); ok && recordResult(job) {
+			requestReconcile(fmt.Sprintf("Job %s 失敗", job.Name))
+		}
+	}
+	jobInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		AddFunc:    onJob,
+		UpdateFunc: func(_, newObj interface{}) { onJob(newObj) },
+		// 還沒結束就被刪除（例如有人手動清理）：補建。已結束的由 TTL 刪除，不必處理。
+		DeleteFunc: func(obj interface{}) {
+			if tomb, ok := obj.(cache.DeletedFinalStateUnknown); ok {
+				obj = tomb.Obj
+			}
+			job, ok := obj.(*batchv1.Job)
+			if !ok {
+				return
+			}
+			onJob(job)
+			if !jobFinished(job) {
+				requestReconcile(fmt.Sprintf("Job %s 未完成就被刪除", job.Name))
 			}
 		},
 	})
@@ -190,14 +380,16 @@ func main() {
 	defer close(stopCh)
 	kfFactory.Start(stopCh)
 	nodeFactory.Start(stopCh)
+	jobFactory.Start(stopCh)
 
-	if !cache.WaitForCacheSync(stopCh, configMapInformer.HasSynced, deploymentInformer.HasSynced, nodeInformer.HasSynced) {
+	if !cache.WaitForCacheSync(stopCh, configMapInformer.HasSynced, deploymentInformer.HasSynced, nodeInformer.HasSynced, jobInformer.HasSynced) {
 		log.Fatalf("cache 同步失敗")
 	}
 
 	if periodicResync > 0 {
 		go func() {
 			for range time.Tick(periodicResync) {
+				markRecheck(time.Now())
 				requestReconcile("定期檢查")
 			}
 		}()
@@ -209,6 +401,9 @@ func main() {
 		select {
 		case <-trigger:
 		default:
+		}
+		if retryTimer != nil {
+			retryTimer.Stop()
 		}
 		requeue, err := reconcileJobs(clientset)
 		if err != nil {
@@ -234,6 +429,20 @@ func isHealthTaint(key string) bool {
 		}
 	}
 	return false
+}
+
+// eligibleIgnoringPressure：不看資源壓力（記憶體、磁碟、PID）的 taint 時，節點是否可用。
+func eligibleIgnoringPressure(node *corev1.Node) bool {
+	n := node.DeepCopy()
+	n.Spec.Taints = nil
+	for _, t := range node.Spec.Taints {
+		switch t.Key {
+		case corev1.TaintNodeMemoryPressure, corev1.TaintNodeDiskPressure, corev1.TaintNodePIDPressure:
+		default:
+			n.Spec.Taints = append(n.Spec.Taints, t)
+		}
+	}
+	return nodeEligible(n)
 }
 
 // nodeEligible：節點沒有被 cordon、Ready，而且沒有「不會被容忍」的 NoSchedule／NoExecute taint
@@ -274,23 +483,23 @@ func nodeStable(node *corev1.Node, now time.Time) bool {
 	return stableWait(node, now) == 0
 }
 
-// stableWait：還要等多久節點才算穩定（0 表示已穩定）。
-// kubelet 時鐘比本機快（LastTransitionTime 在未來）時視為剛恢復，等滿 nodeStableFor。
+// stableWait：節點恢復可用後還要等多久才算穩定（0 表示已穩定）。
 func stableWait(node *corev1.Node, now time.Time) time.Duration {
-	since := now.Sub(readySince(node))
-	switch {
-	case since < 0:
-		return nodeStableFor
-	case since >= nodeStableFor:
-		return 0
-	default:
+	if since := now.Sub(recoveredAt(node, now)); since < nodeStableFor {
 		return nodeStableFor - since
 	}
+	return 0
 }
 
 // recoveredAt：節點最近一次恢復可用的時間（Ready 轉換或 eligibleSince 中較晚者）。
-func recoveredAt(node *corev1.Node) time.Time {
+// kubelet 時鐘偏快時 Ready 的時間會在未來，不能直接採用（否則會一直被當成剛恢復），
+// 改用本機第一次看到它的時間。
+func recoveredAt(node *corev1.Node, now time.Time) time.Time {
 	t := readySince(node)
+	if t.After(now) {
+		t = time.Time{}
+		eligibleSince.LoadOrStore(node.Name, now)
+	}
 	if v, ok := eligibleSince.Load(node.Name); ok {
 		if e := v.(time.Time); e.After(t) {
 			t = e
@@ -299,14 +508,24 @@ func recoveredAt(node *corev1.Node) time.Time {
 	return t
 }
 
-// jobFailedAt：Job 失敗（例如超過 activeDeadlineSeconds）的時間；未失敗回傳零值。
-func jobFailedAt(job *batchv1.Job) time.Time {
+// jobConditionTime：Job 的某個 condition 成立的時間；不成立回傳零值。
+func jobConditionTime(job *batchv1.Job, t batchv1.JobConditionType) time.Time {
 	for _, c := range job.Status.Conditions {
-		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
+		if c.Type == t && c.Status == corev1.ConditionTrue {
 			return c.LastTransitionTime.Time
 		}
 	}
 	return time.Time{}
+}
+
+// jobFailedAt：Job 失敗（例如超過 activeDeadlineSeconds）的時間；未失敗回傳零值。
+func jobFailedAt(job *batchv1.Job) time.Time {
+	return jobConditionTime(job, batchv1.JobFailed)
+}
+
+// jobFinished：Job 已完成或已失敗。
+func jobFinished(job *batchv1.Job) bool {
+	return !jobConditionTime(job, batchv1.JobComplete).IsZero() || !jobFailedAt(job).IsZero()
 }
 
 // tolerationsFor：只容忍節點上在 tolerateTaintKeys 清單內的 taint（例如 control-plane、restricted-gpu）。
@@ -349,7 +568,8 @@ func spawnerConfigMapName(dep *appsv1.Deployment) string {
 // reconcileJobs：只補缺的 Job，不再每次刪除重建全部 Job。
 //   - 每個（映像, 可用且穩定的節點）若沒有對應的 Job 就建立。
 //   - 已存在的 Job（執行中、完成）不動，交給 activeDeadlineSeconds／ttlSecondsAfterFinished 收尾；
-//     TTL 刪除後，下一次 reconcile（定期檢查）才會再建立，等於定期重新確認映像存在。
+//     成功的 Job 被 TTL 刪除後，等到定期檢查才會再建立，等於定期重新確認映像存在。
+//   - 失敗的 Job 依 failedRetryWait 退避重試（10 分鐘起、每次加倍、上限 2 小時）。
 //   - 刪除：映像已不在清單、節點已不存在、舊版留下沒有標籤的 Job、名稱相同但映像不同的 Job，
 //     以及節點在「Job 失敗之後」才恢復的失敗 Job（讓它重拉）。
 //
@@ -390,7 +610,12 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 		log.Printf("解析 spawner_ui_config.yaml 失敗: %v", err)
 		return 0, nil // 設定內容錯誤，重試也沒用，等 ConfigMap 更新
 	}
-	images := spawnerCfg.SpawnerFormDefaults.Image.Options
+	var images []string
+	for _, image := range spawnerCfg.SpawnerFormDefaults.Image.Options {
+		if image = strings.TrimSpace(image); image != "" {
+			images = append(images, image)
+		}
+	}
 
 	nodes, err := clientset.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
 	if err != nil {
@@ -427,6 +652,13 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 	imageWanted := map[string]bool{}
 	for _, image := range images {
 		imageWanted[image] = true
+	}
+	for i := range jobList.Items {
+		recordResult(&jobList.Items[i])
+	}
+	forgetResults(imageWanted, nodeExists)
+	for name, t := range desired {
+		resetFailures(name, nodeByName[t.node], now)
 	}
 
 	// 清除不再需要的 Job
@@ -465,9 +697,20 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 		case isDesired && job.Annotations[annoImage] != t.image:
 			stale, why = true, "名稱相同但映像不同"
 		case isDesired:
-			// 節點在 Job 失敗之後才恢復：刪掉讓它重拉，不必等 TTL 與定期檢查
-			if failedAt := jobFailedAt(job); !failedAt.IsZero() && recoveredAt(nodeByName[t.node]).After(failedAt) {
-				stale, why = true, "節點恢復前失敗的 Job"
+			res := lastResult(job.Name, t.image)
+			switch {
+			case !jobConditionTime(job, batchv1.JobComplete).IsZero():
+				// 拉完之後節點又重新恢復（可能重灌過）：重新確認
+				if !alreadyPulled(res, nodeByName[t.node], now) {
+					stale, why = true, "節點恢復前完成的 Job"
+				}
+			case !jobFailedAt(job).IsZero():
+				// 節點已恢復或退避時間已到就刪掉重拉；否則到時再來
+				if wait := failedRetryWait(res, now); wait > 0 {
+					addRequeue(wait)
+				} else {
+					stale, why = true, "重試失敗的 Job"
+				}
 			}
 		default:
 			if !imageWanted[job.Annotations[annoImage]] {
@@ -499,6 +742,14 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 	created := 0
 	for jobName, t := range desired {
 		if existing[jobName] {
+			continue
+		}
+		res := lastResult(jobName, t.image)
+		if wait := failedRetryWait(res, now); wait > 0 {
+			addRequeue(wait) // 上次失敗的 Job 已被 TTL 刪除，但還沒到重試時間
+			continue
+		}
+		if res.failures == 0 && alreadyPulled(res, nodeByName[t.node], now) && !recheckNeeded(res) {
 			continue
 		}
 		job := &batchv1.Job{
@@ -542,10 +793,11 @@ func reconcileJobs(clientset kubernetes.Interface) (requeue time.Duration, err e
 				TTLSecondsAfterFinished: &ttlSecondsAfterFinished,
 			},
 		}
-		_, err := clientset.BatchV1().Jobs(pullImageNS).Create(ctx, job, metav1.CreateOptions{})
+		createdJob, err := clientset.BatchV1().Jobs(pullImageNS).Create(ctx, job, metav1.CreateOptions{})
 		switch {
 		case err == nil:
 			created++
+			recordStart(createdJob, t.image, t.node, time.Now())
 			log.Printf("建立 Job %s (image: %s, node: %s) 成功", jobName, t.image, t.node)
 		case apierrors.IsAlreadyExists(err):
 			// 同名 Job 還在刪除中，稍後再補

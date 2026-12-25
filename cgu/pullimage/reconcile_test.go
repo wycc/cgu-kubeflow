@@ -103,6 +103,10 @@ func realNodes() []runtime.Object {
 }
 
 func newCluster(images []string, extra ...runtime.Object) *fake.Clientset {
+	resultsMu.Lock()
+	results = map[string]*pullResult{} // 每個測試叢集從空的結果紀錄開始
+	recheckAt = time.Time{}
+	resultsMu.Unlock()
 	objs := []runtime.Object{mkDeployment(cmName), mkConfigMap(cmName, images...)}
 	// other ConfigMaps with the same prefix that the Deployment does NOT reference
 	objs = append(objs, mkConfigMap("jupyter-web-app-config-old", "cguaicadmin/should-not-be-used:V0"))
@@ -840,17 +844,17 @@ func TestReconcileDeletingJobNoFinalizer(t *testing.T) {
 
 // A node that recovered by losing a taint/cordon (Ready unchanged) gets its earlier failed Job replaced.
 func TestReconcileFailedJobAfterUncordon(t *testing.T) {
-	failed := failedJob(imgTF, "hs5800-3", time.Now().Add(-20*time.Minute))
+	failed := failedJob(imgTF, "hs5800-3", time.Now().Add(-5*time.Minute))
 	cs := newCluster(testImages, failed)
-	// without a recorded recovery, the failed job is kept (bad tag case)
+	// without a recorded recovery, the failed job waits for its retry delay
 	if _, err := reconcileJobs(cs); err != nil {
 		t.Fatal(err)
 	}
 	if c := jobActions(cs); c.deletes != 0 {
 		t.Fatalf("failed job deleted without recovery: %v", c.deleted)
 	}
-	// node informer recorded an uncordon 5 minutes ago
-	eligibleSince.Store("hs5800-3", time.Now().Add(-5*time.Minute))
+	// node informer recorded an uncordon 2 minutes ago
+	eligibleSince.Store("hs5800-3", time.Now().Add(-2*time.Minute))
 	defer eligibleSince.Delete("hs5800-3")
 	cs.ClearActions()
 	if _, err := reconcileJobs(cs); err != nil {
@@ -863,7 +867,7 @@ func TestReconcileFailedJobAfterUncordon(t *testing.T) {
 }
 
 // A Job that failed before its node recovered is deleted and recreated;
-// a Job that failed while the node was healthy (e.g. bad tag) is left for TTL/periodic resync.
+// a Job that just failed on a healthy node (e.g. bad tag) waits for its retry delay.
 func TestReconcileFailedJobs(t *testing.T) {
 	recovered := mkNode("recovered", corev1.ConditionTrue, time.Now().Add(-5*time.Minute), false)
 	before := failedJob(imgRD, "recovered", time.Now().Add(-30*time.Minute))
@@ -900,5 +904,326 @@ func TestReconcileImageMismatchReplaced(t *testing.T) {
 	jobs := listJobs(t, cs)
 	if got := jobs[j.Name].Annotations[annoImage]; got != imgRD {
 		t.Errorf("annotation=%q, want %q", got, imgRD)
+	}
+}
+
+// ---------- v2.2: 失敗重試、結果紀錄 ----------
+
+func completeJob(image, node string, at time.Time) *batchv1.Job {
+	j := managedJob(image, node)
+	j.Status.Conditions = []batchv1.JobCondition{{
+		Type: batchv1.JobComplete, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(at),
+	}}
+	return j
+}
+
+func deleteJob(t *testing.T, cs *fake.Clientset, name string) {
+	t.Helper()
+	if err := cs.BatchV1().Jobs(pullImageNS).Delete(context.Background(), name, metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	cs.ClearActions()
+}
+
+func created(cs *fake.Clientset, name string) bool {
+	for _, n := range jobActions(cs).createdNames {
+		if n == name {
+			return true
+		}
+	}
+	return false
+}
+
+func near(d, want time.Duration) bool { return d > want-5*time.Second && d < want+5*time.Second }
+
+// 失敗的 Job：時間未到就保留並要求到時再跑；時間到了就刪掉重建。
+func TestFailedJobRetriedAfterDelay(t *testing.T) {
+	early := failedJob(imgTF, "hs5800-1", time.Now().Add(-4*time.Minute))
+	cs := newCluster(testImages, early)
+	requeue, err := reconcileJobs(cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := jobActions(cs); c.deletes != 0 || !near(requeue, 6*time.Minute) {
+		t.Errorf("too early: deletes=%v requeue=%s, want none and ~6m", c.deleted, requeue)
+	}
+
+	due := failedJob(imgTF, "hs5800-1", time.Now().Add(-11*time.Minute))
+	cs = newCluster(testImages, due)
+	mustReconcile(t, cs)
+	if c := jobActions(cs); c.deletes != 1 || c.deleted[0] != due.Name || !created(cs, due.Name) {
+		t.Errorf("due job not replaced: deletes=%v", c.deleted)
+	}
+}
+
+// Too many pods 的情境：失敗的 Job 被 TTL 刪掉後，仍記得要等多久、到時會重建，而不是等 6 小時。
+func TestFailedJobRememberedAfterTTL(t *testing.T) {
+	j := failedJob(imgTF, "hs5800-1", time.Now())
+	j.UID = "u1"
+	cs := newCluster(testImages, j)
+	mustReconcile(t, cs)
+	deleteJob(t, cs, j.Name)
+	requeue, err := reconcileJobs(cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created(cs, j.Name) || !near(requeue, minFailedJobRetry) {
+		t.Fatalf("created=%v requeue=%s, want wait of ~%s", created(cs, j.Name), requeue, minFailedJobRetry)
+	}
+	results[j.Name].failedAt = time.Now().Add(-minFailedJobRetry - time.Second)
+	mustReconcile(t, cs)
+	if !created(cs, j.Name) {
+		t.Error("job not recreated once the retry delay passed")
+	}
+}
+
+func TestFailedRetryBackoff(t *testing.T) {
+	now := time.Now()
+	for failures, want := range map[int]time.Duration{0: 0, 1: 10 * time.Minute, 2: 20 * time.Minute, 3: 40 * time.Minute, 4: 80 * time.Minute, 5: 2 * time.Hour, 50: 2 * time.Hour} {
+		if got := failedRetryWait(pullResult{failures: failures, failedAt: now}, now); got != want {
+			t.Errorf("failures=%d wait=%s, want %s", failures, got, want)
+		}
+	}
+}
+
+// 節點恢復後失敗次數歸零：立刻重試，之後第一次再失敗只等 10 分鐘，不是 2 小時。
+func TestFailureCountResetOnRecovery(t *testing.T) {
+	old := failedJob(imgTF, "hs5800-1", time.Now().Add(-5*time.Minute))
+	cs := newCluster(testImages, old)
+	results[old.Name] = &pullResult{image: imgTF, node: "hs5800-1", failures: 4, failedAt: time.Now().Add(-6 * time.Minute)}
+	eligibleSince.Store("hs5800-1", time.Now().Add(-2*time.Minute))
+	defer eligibleSince.Delete("hs5800-1")
+	mustReconcile(t, cs)
+	if !created(cs, old.Name) {
+		t.Fatal("node recovered: failed job must be retried at once")
+	}
+	recordResult(old) // informer 又送來同一個舊 Job
+	deleteJob(t, cs, old.Name)
+	again := failedJob(imgTF, "hs5800-1", time.Now())
+	if err := cs.Tracker().Add(again); err != nil {
+		t.Fatal(err)
+	}
+	if requeue, err := reconcileJobs(cs); err != nil || !near(requeue, minFailedJobRetry) {
+		t.Errorf("first failure after recovery: requeue=%s err=%v, want ~%s", requeue, err, minFailedJobRetry)
+	}
+}
+
+// 同一個失敗的 Job 只計一次；成功後歸零；較舊的失敗不會蓋掉較新的成功。
+func TestRecordResult(t *testing.T) {
+	newCluster(testImages)
+	now := time.Now()
+	f := failedJob(imgTF, "hs5800-1", now.Add(-30*time.Minute))
+	f.UID = "a"
+	if !recordResult(f) || recordResult(f) {
+		t.Error("same failed job must be counted exactly once")
+	}
+	g := failedJob(imgTF, "hs5800-1", now.Add(-10*time.Minute))
+	g.UID = "b"
+	if !recordResult(g) || results[g.Name].failures != 2 {
+		t.Errorf("failures=%d, want 2", results[g.Name].failures)
+	}
+	recordResult(completeJob(imgTF, "hs5800-1", now))
+	if recordResult(g) || results[g.Name].failures != 0 {
+		t.Errorf("old failure must not override a newer success: %+v", results[g.Name])
+	}
+	if recordResult(legacyJob("x", imgTF, "hs5800-1")) || recordResult(managedJob(imgRD, "hs5800-1")) || len(results) != 1 {
+		t.Error("unmanaged or running jobs must not be recorded")
+	}
+}
+
+// 成功的 Job 被 TTL 刪除後，其他節點的事件不會讓它重建；定期檢查時才會。
+func TestSucceededJobNotRecreatedUntilResync(t *testing.T) {
+	j := completeJob(imgTF, "hs5800-1", time.Now())
+	cs := newCluster(testImages, j)
+	mustReconcile(t, cs)
+	deleteJob(t, cs, j.Name)
+	mustReconcile(t, cs)
+	if created(cs, j.Name) {
+		t.Error("recently pulled image was pulled again")
+	}
+	results[j.Name].succeededAt = time.Now().Add(-5 * time.Hour)
+	mustReconcile(t, cs)
+	if created(cs, j.Name) {
+		t.Error("only the periodic check may verify old successes again")
+	}
+	markRecheck(time.Now().Add(-time.Second))
+	mustReconcile(t, cs)
+	if !created(cs, j.Name) {
+		t.Error("periodic check must verify the image again")
+	}
+	recordResult(completeJob(imgTF, "hs5800-1", time.Now()))
+	deleteJob(t, cs, j.Name)
+	mustReconcile(t, cs)
+	if created(cs, j.Name) {
+		t.Error("periodic check must verify each image only once")
+	}
+}
+
+// 節點在成功之後重新恢復（可能重灌過）：要重新拉。映像移除後再加回來：也要重新拉。
+func TestSucceededJobRecreatedWhenNeeded(t *testing.T) {
+	j := completeJob(imgTF, "hs5800-1", time.Now().Add(-10*time.Minute))
+	cs := newCluster(testImages, j)
+	mustReconcile(t, cs)
+	deleteJob(t, cs, j.Name)
+	eligibleSince.Store("hs5800-1", time.Now().Add(-2*time.Minute))
+	defer eligibleSince.Delete("hs5800-1")
+	mustReconcile(t, cs)
+	if !created(cs, j.Name) {
+		t.Error("node recovered after the pull: image must be checked again")
+	}
+
+	forgetResults(map[string]bool{imgRD: true}, map[string]bool{"hs5800-1": true})
+	if res := lastResult(j.Name, imgTF); !res.succeededAt.IsZero() {
+		t.Error("results of removed images must be forgotten")
+	}
+}
+
+// kubelet 時鐘偏快：第一次看到後等 60 秒就派工，不會一直略過。
+func TestClockAheadNodeEventuallyStable(t *testing.T) {
+	now := time.Now()
+	n := mkNode("clock-ahead", corev1.ConditionTrue, now.Add(8*time.Hour), false)
+	defer eligibleSince.Delete(n.Name)
+	if got := stableWait(n, now); got != nodeStableFor {
+		t.Errorf("first sight: wait=%s, want %s", got, nodeStableFor)
+	}
+	if got := stableWait(n, now.Add(nodeStableFor)); got != 0 {
+		t.Errorf("after %s: wait=%s, want 0", nodeStableFor, got)
+	}
+}
+
+// 剛 uncordon 或 taint 剛解除（Ready 時間沒變）也要等節點穩定。
+func TestStableWaitAfterTaintRemoved(t *testing.T) {
+	now := time.Now()
+	n := mkNode("flapping", corev1.ConditionTrue, longAgo, false)
+	eligibleSince.Store(n.Name, now.Add(-20*time.Second))
+	defer eligibleSince.Delete(n.Name)
+	if got := stableWait(n, now); got != 40*time.Second {
+		t.Errorf("wait=%s, want 40s", got)
+	}
+}
+
+// 節點恢復的判斷：壓力解除不算恢復；cordon 與壓力並存時，uncordon 當下就要記錄。
+func TestNoteNodeUpdate(t *testing.T) {
+	disk := corev1.Taint{Key: corev1.TaintNodeDiskPressure, Effect: corev1.TaintEffectNoSchedule}
+	cilium := corev1.Taint{Key: "node.cilium.io/agent-not-ready", Effect: corev1.TaintEffectNoSchedule}
+	mk := func(cordoned bool, taints ...corev1.Taint) *corev1.Node {
+		return mkNode("note", corev1.ConditionTrue, longAgo, cordoned, taints...)
+	}
+	for _, c := range []struct {
+		name            string
+		old, new        *corev1.Node
+		trigger, record bool
+	}{
+		{"no change", mk(false), mk(false), false, false},
+		{"uncordon", mk(true), mk(false), true, true},
+		{"cilium taint removed", mk(false, cilium), mk(false), true, true},
+		{"pressure removed", mk(false, disk), mk(false), true, false},
+		{"uncordon under pressure", mk(true, disk), mk(false, disk), false, true},
+		{"becomes ready", deadNode("note"), mk(false), true, true},
+		{"goes down", mk(false), deadNode("note"), false, false},
+	} {
+		eligibleSince.Delete("note")
+		trigger := noteNodeUpdate(c.old, c.new, time.Now())
+		_, record := eligibleSince.Load("note")
+		if trigger != c.trigger || record != c.record {
+			t.Errorf("%s: trigger=%v record=%v, want %v %v", c.name, trigger, record, c.trigger, c.record)
+		}
+	}
+	eligibleSince.Delete("note")
+}
+
+// 完成的 Job 還在，但節點之後重新恢復（可能重灌）：刪掉重建。
+func TestCompletedJobReplacedAfterRecovery(t *testing.T) {
+	j := completeJob(imgTF, "hs5800-1", time.Now().Add(-5*time.Minute))
+	cs := newCluster(testImages, j)
+	eligibleSince.Store("hs5800-1", time.Now().Add(-2*time.Minute))
+	defer eligibleSince.Delete("hs5800-1")
+	mustReconcile(t, cs)
+	if c := jobActions(cs); c.deletes != 1 || !created(cs, j.Name) {
+		t.Errorf("completed job not replaced: deletes=%v", c.deleted)
+	}
+}
+
+// 定期檢查當下節點有磁碟壓力：略過它，但壓力解除後要補上這次檢查，不能等下一個 6 小時。
+func TestRecheckNotLostForNodeUnderPressure(t *testing.T) {
+	disk := corev1.Taint{Key: corev1.TaintNodeDiskPressure, Effect: corev1.TaintEffectNoSchedule}
+	cs := newCluster(testImages, mkNode("full", corev1.ConditionTrue, longAgo, false, disk))
+	name := generateJobName(imgTF, "full")
+	results[name] = &pullResult{image: imgTF, node: "full", succeededAt: time.Now().Add(-time.Hour)}
+	markRecheck(time.Now())
+	mustReconcile(t, cs)
+	if created(cs, name) {
+		t.Fatal("node under pressure must be skipped")
+	}
+	if err := cs.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), mkNode("full", corev1.ConditionTrue, longAgo, false), ""); err != nil {
+		t.Fatal(err)
+	}
+	mustReconcile(t, cs)
+	if !created(cs, name) {
+		t.Error("recheck was lost for the node that had been skipped")
+	}
+}
+
+// 某個 Job 一直建立失敗時，其他已成功的映像不會跟著重跑。
+func TestPersistentCreateErrorDoesNotRepeatOthers(t *testing.T) {
+	cs := newCluster(testImages)
+	bad := generateJobName(imgRD, "hs5800-1")
+	cs.PrependReactor("create", "jobs", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if a.(k8stesting.CreateAction).GetObject().(*batchv1.Job).Name == bad {
+			return true, nil, errors.New("invalid")
+		}
+		return false, nil, nil
+	})
+	markRecheck(time.Now().Add(-time.Minute))
+	for round := 0; round < 3; round++ {
+		cs.ClearActions()
+		if _, err := reconcileJobs(cs); err == nil {
+			t.Fatal("want create error")
+		}
+		want := 1
+		if round == 0 {
+			want = len(testImages) * len(eligibleNodes)
+		}
+		if c := jobActions(cs); c.creates != want {
+			t.Errorf("round %d: %d creates, want %d", round, c.creates, want)
+		}
+		for name, j := range listJobs(t, cs) { // 全部成功，然後被 TTL 刪除
+			recordResult(completeJob(j.Annotations[annoImage], j.Labels[labelNode], time.Now()))
+			deleteJob(t, cs, name)
+		}
+	}
+}
+
+// controller-manager 時鐘慢 5 分鐘：恢復後才建立的 Job 不能被當成恢復前結束。
+func TestResultClampedToStartTime(t *testing.T) {
+	newCluster(testImages)
+	now := time.Now()
+	n := mkNode("skew", corev1.ConditionTrue, longAgo, false)
+	eligibleSince.Store(n.Name, now.Add(-2*time.Minute))
+	defer eligibleSince.Delete(n.Name)
+	f := failedJob(imgTF, n.Name, now.Add(-5*time.Minute))
+	f.UID = "f"
+	recordStart(f, imgTF, n.Name, now)
+	if !recordResult(f) || recordResult(f) {
+		t.Fatal("failure must be counted once")
+	}
+	resetFailures(f.Name, n, now)
+	if res := lastResult(f.Name, imgTF); res.failures != 1 || failedRetryWait(res, now) != minFailedJobRetry {
+		t.Errorf("backoff lost because of clock skew: %+v", res)
+	}
+	c := completeJob(imgTF, n.Name, now.Add(-5*time.Minute))
+	c.UID = "c"
+	recordStart(c, imgTF, n.Name, now)
+	recordResult(c)
+	if !alreadyPulled(lastResult(c.Name, imgTF), n, now) {
+		t.Error("success after recovery treated as before recovery")
+	}
+}
+
+func TestBlankImagesIgnored(t *testing.T) {
+	cs := newCluster([]string{imgTF, "\"\"", "\"  \""})
+	mustReconcile(t, cs)
+	if c := jobActions(cs); c.creates != len(eligibleNodes) {
+		t.Errorf("creates=%d, want %d", c.creates, len(eligibleNodes))
 	}
 }
