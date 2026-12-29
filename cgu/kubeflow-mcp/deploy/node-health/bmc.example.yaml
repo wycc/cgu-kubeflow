@@ -1,0 +1,12 @@
+# Node name -> BMC web address for the dashboard's "BMC" button.
+# Copy to ~/.config/kubeflow-node-health-web/bmc.yaml (chmod 600) and rerun install.py.
+#
+# - Keys must be the Kubernetes Node names (kubectl get nodes).
+# - https only; no user:password@ in the URL and no credential fields: log in on the BMC page.
+# - The 192.0.2.x addresses are documentation examples, not real BMCs.
+nodes:
+  gpu-worker-1:
+    url: https://192.0.2.27/
+    vendor: Supermicro
+    note: 機櫃 A3，GPU 節點
+  cpu-worker-1: https://192.0.2.26/

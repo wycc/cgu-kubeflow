@@ -1,0 +1,73 @@
+# kubeflow-mcp RBAC（獨立操作機 + 受控修復模式）
+#
+# 用途：在正式叢集建立專用 ServiceAccount 與最小化權限，
+#       供操作機上的 kubeflow-mcp 透過 token kubeconfig 使用。
+#
+# 套用：kubectl apply -f deploy/rbac.yaml
+#
+# 注意：含寫入動作（delete pods / patch deployments / create+delete daemonsets）。
+#       若正式環境暫不需要 repair.purge_image，可移除 daemonsets 那條規則收斂風險。
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeflow-mcp
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeflow-mcp
+rules:
+  # ---- 唯讀診斷（observe.*）----
+  - apiGroups: [""]
+    resources:
+      - pods
+      - pods/log
+      - services
+      - configmaps
+      - persistentvolumeclaims
+      - persistentvolumes
+      - endpoints
+      - events
+      - nodes
+    verbs: [get, list]
+  - apiGroups: ["apps"]
+    resources: [deployments, statefulsets]
+    verbs: [get, list]
+  - apiGroups: ["events.k8s.io"]
+    resources: [events]
+    verbs: [get, list]
+  - apiGroups: ["kubeflow.org"]
+    resources: [notebooks, profiles]
+    verbs: [get, list]
+  - apiGroups: ["networking.istio.io"]
+    resources: [virtualservices, gateways]
+    verbs: [get, list]
+  - apiGroups: ["security.istio.io"]
+    resources: [requestauthentications, authorizationpolicies]
+    verbs: [get, list]
+
+  # ---- 受控修復（repair.*）----
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [delete]                 # repair.delete_pod
+  - apiGroups: ["apps"]
+    resources: [deployments]
+    verbs: [patch]                  # repair.rollout_restart / monitor 自動修復
+  - apiGroups: ["apps"]
+    resources: [daemonsets]
+    verbs: [create, delete]         # repair.purge_image（如不需要可整段移除）
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeflow-mcp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-mcp
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-mcp
+    namespace: kube-system

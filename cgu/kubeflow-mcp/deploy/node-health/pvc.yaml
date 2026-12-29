@@ -1,0 +1,15 @@
+# 健診報告歷史。CronJob 的 Pod 結束後報告仍保存在這裡。
+# 報告是小型 JSON/Markdown，每 4 小時一份、保留 90 天約 540 份，1Gi 足夠。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: kubeflow-node-health-reports
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+spec:
+  accessModes: [ReadWriteOnce]
+  # storageClassName: <依叢集填寫；省略則用預設 StorageClass>
+  resources:
+    requests:
+      storage: 1Gi

@@ -1,0 +1,9 @@
+{
+  "gpu-worker-01": {
+    "host": "192.0.2.10",
+    "user": "mcp-operator",
+    "gpu_expected": 2,
+    "services": ["kubelet", "containerd", "nvidia-persistenced"],
+    "auto_restart_services": ["nvidia-persistenced"]
+  }
+}

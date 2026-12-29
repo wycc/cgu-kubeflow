@@ -1,0 +1,40 @@
+# Optional, per teaching namespace. Requires the existing pod/PDB read permissions.
+# Remove the batch patch rule unless stopping Jobs and CronJobs is required.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeflow-node-power-workloads
+  namespace: maintenance-test
+rules:
+  - apiGroups: [apps]
+    resources: [deployments, replicasets, statefulsets]
+    verbs: [list]
+  - apiGroups: [apps]
+    resources: [deployments/scale, replicasets/scale, statefulsets/scale]
+    verbs: [patch]
+  - apiGroups: [autoscaling]
+    resources: [horizontalpodautoscalers]
+    verbs: [list]
+  - apiGroups: [kubeflow.org]
+    resources: [notebooks]
+    verbs: [list]
+  - apiGroups: [kubevirt.io]
+    resources: [virtualmachines, virtualmachineinstances]
+    verbs: [list]
+  - apiGroups: [batch]
+    resources: [jobs, cronjobs]
+    verbs: [list, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeflow-node-power-workloads
+  namespace: maintenance-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubeflow-node-power-workloads
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-power
+    namespace: kube-system
