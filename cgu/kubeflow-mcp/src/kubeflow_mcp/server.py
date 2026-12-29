@@ -892,6 +892,8 @@ def notebook_diagnose(
     if pod and include_logs:
         log_excerpt = _pod_log_excerpt(namespace, pod.metadata.name)
         if log_excerpt:
+            # Mask before slicing so a credential cannot lose its identifying prefix.
+            log_excerpt, _ = workload_ops.redact(log_excerpt)
             findings.append({"title": "Pod logs", "detail": log_excerpt[-2000:]})
 
     # Every container, init containers included: a bad image in an init container also stops

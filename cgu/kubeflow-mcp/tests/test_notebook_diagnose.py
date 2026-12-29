@@ -1,5 +1,6 @@
 """observe.notebook_diagnose for a notebook that will not start. Fakes only: no cluster."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -51,13 +52,20 @@ def event(reason, message, name=NB):
 @pytest.fixture
 def cluster(monkeypatch):
     """Healthy surroundings; each test sets the notebook, its Pod and the namespace events."""
-    world = SimpleNamespace(notebook=notebook(), pod=None, events=[], quota_calls=0)
+    world = SimpleNamespace(
+        notebook=notebook(), pod=None, events=[], quota_calls=0, logs="", log_reads=0
+    )
     quota = SimpleNamespace(
         metadata=SimpleNamespace(name="kf-resource-quota"),
         status=SimpleNamespace(hard={"requests.nvidia.com/gpu": "1"}, used={"requests.nvidia.com/gpu": "1"}),
     )
 
     class Core:
+        def read_namespaced_pod_log(self, name, namespace, container, tail_lines):
+            assert (namespace, name) == (NS, world.pod.metadata.name)
+            world.log_reads += 1
+            return world.logs
+
         def list_namespaced_resource_quota(self, namespace):
             world.quota_calls += 1
             assert namespace == NS
@@ -70,7 +78,6 @@ def cluster(monkeypatch):
     monkeypatch.setattr(server, "_endpoints_for_service", lambda ns, name: None)
     monkeypatch.setattr(server, "_summarize_endpoints", lambda endpoints: {"ready": 1, "notReady": 0})
     monkeypatch.setattr(server, "_find_virtual_service", lambda ns, name: {"metadata": {"name": NB}, "spec": {}})
-    monkeypatch.setattr(server, "_pod_log_excerpt", lambda ns, name, container=None: "")
     monkeypatch.setattr(server, "_deployment_health", lambda ns, name: {"status": "Healthy"})
     monkeypatch.setattr(server, "_core_api", lambda: Core())
     return world
@@ -82,6 +89,39 @@ def diagnose():
 
 def categories(result):
     return {c.get("category") for c in result["suspected_causes"]}
+
+
+def test_default_diagnosis_redacts_pod_logs_and_preserves_findings(cluster):
+    cluster.pod = pod(waiting=("CrashLoopBackOff", "retrying"))
+    cluster.logs = (
+        "Jupyter: https://notebook.example.test/lab?token=mock-launch-value\n"
+        "Authorization: Bearer mock-header-value\n"
+        "Kernel failed to start"
+    )
+    result = server.notebook_diagnose(NS, NB)
+    response = json.dumps(result)
+    assert "mock-launch-value" not in response and "mock-header-value" not in response
+    logs = next(f["detail"] for f in result["findings"] if f["title"] == "Pod logs")
+    assert "lab?token=<redacted>" in logs and "Kernel failed to start" in logs
+    assert "crash" in categories(result)
+
+
+def test_diagnosis_redacts_before_taking_the_log_tail(cluster):
+    cluster.pod = pod(phase="Running")
+    # Slicing first would remove the token label but leave part of its value.
+    cluster.logs = "." * 2100 + "?token=" + "mock-value-" * 200 + "\nKernel ready"
+    result = diagnose()
+    logs = next(f["detail"] for f in result["findings"] if f["title"] == "Pod logs")
+    assert len(logs) == 2000
+    assert logs.endswith("?token=<redacted>\nKernel ready")
+    assert "mock-value" not in json.dumps(result)
+
+
+def test_diagnosis_without_logs_skips_the_log_request(cluster):
+    cluster.pod = pod(phase="Running")
+    result = server.notebook_diagnose(NS, NB, include_logs=False)
+    assert cluster.log_reads == 0
+    assert all(f["title"] != "Pod logs" for f in result["findings"])
 
 
 def test_quota_exceeded_is_named_and_shows_quota_usage(cluster):

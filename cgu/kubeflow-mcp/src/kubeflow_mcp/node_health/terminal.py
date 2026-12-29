@@ -57,10 +57,24 @@ def diagnostic(source, tools, user, body):
         status, result = tools.power.host_check(name, user)
         if status != 200:
             return status, {"error": "此節點的主機檢查不可用，請確認執行器支援範圍"}
-        host = result["host"]
-        lines.append("主機檢查  " + host["status"])
-        for service, item in host.get("services", {}).items():
-            lines.append(f"{service:<20} {item.get('output') or '未回報'}")
+        host = result.get("host") if isinstance(result, dict) else None
+        if not isinstance(host, dict):
+            return 502, {"error": "主機檢查回應格式錯誤"}
+        host_status = host.get("status")
+        if not isinstance(host_status, str) or not host_status:
+            host_status = "未回報"
+        lines.append("主機檢查  " + host_status)
+        services = host.get("services")
+        if not isinstance(services, dict):
+            lines.append("服務狀態未回報")
+        elif not services:
+            lines.append("沒有服務資料")
+        else:
+            for service, active in services.items():
+                state = "未回報"
+                if isinstance(active, bool):
+                    state = "active" if active else "inactive"
+                lines.append(f"{service:<20} {state}")
         return 200, {"lines": lines}
     if query == "pods":
         data = tools.notebooks.workloads

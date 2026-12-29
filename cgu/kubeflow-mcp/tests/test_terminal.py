@@ -5,14 +5,15 @@ import json
 import socket
 import threading
 import time
+from unittest.mock import Mock
 
 import pytest
 import websocket
+from test_node_health_management import ADMIN, SECRET, FakeSource, call, cluster
 
-from kubeflow_mcp.node_health import terminal, web
+from kubeflow_mcp.node_health import power_executor, terminal, web
 from kubeflow_mcp.node_health.history import ReportStore
 from kubeflow_mcp.node_health.management import AuditLog
-from test_node_health_management import ADMIN, SECRET, FakeSource, call, cluster
 
 ORIGIN = "https://example.test"
 KEY = "ssh-ed25519 " + base64.b64encode(b"\0\0\0\x0bssh-ed25519\0\0\0\x20" + bytes(32)).decode()
@@ -51,6 +52,56 @@ def test_admin_only_and_diagnostic_whitelist(site):
         res, data = call(httpd, "POST", QUERY, body={"node": "cp", "command": cmd})
         assert res.status == 200 and data["lines"]
     assert len(tools.audit.recent()) == 5
+
+
+def test_services_renders_executor_summary_for_admin_only(site):
+    httpd, tools = site
+    services = {"kubelet": {"active": True}, "containerd": {"active": False}}
+    report = {"findings": {"host": {"status": "ok", "services": services}}}
+    host = power_executor._host_summary(report)
+    executor = Mock()
+    tools.power.executor = executor
+    executor.call.return_value = {"ok": True, "host": host}
+    body = {"node": "worker", "command": "services"}
+    assert call(httpd, "POST", QUERY, user="team", body=body)[0].status == 403
+    executor.call.assert_not_called()
+    response, data = call(httpd, "POST", QUERY, body=body)
+    assert response.status == 200
+    executor.call.assert_called_once_with({"op": "host_check", "node": "worker", "user": ADMIN})
+    assert dict(line.split() for line in data["lines"][1:]) == {
+        "kubelet": "active", "containerd": "inactive",
+    }
+
+
+@pytest.mark.parametrize(
+    "host, expected",
+    [
+        ({"status": "ok", "services": {}}, ["主機檢查 ok", "沒有服務資料"]),
+        ({"status": "ok"}, ["主機檢查 ok", "服務狀態未回報"]),
+        ({"status": None, "services": []}, ["主機檢查 未回報", "服務狀態未回報"]),
+        (
+            {"status": "ok", "services": {"a": "false", "b": 1, "c": None, "d": {"output": "raw"}}},
+            ["主機檢查 ok", "a 未回報", "b 未回報", "c 未回報", "d 未回報"],
+        ),
+    ],
+)
+def test_services_empty_or_invalid_data(host, expected):
+    source = FakeSource(cluster(("worker", "True")))
+    executor = Mock()
+    executor.call.return_value = {"ok": True, "host": host}
+    tools = web.AdminTools.build(source, executor=executor)
+    status, data = terminal.diagnostic(source, tools, ADMIN, {"node": "worker", "command": "services"})
+    assert status == 200
+    assert [" ".join(line.split()) for line in data["lines"]] == expected
+
+
+def test_services_rejects_malformed_host(site):
+    httpd, tools = site
+    tools.power.executor = Mock()
+    tools.power.executor.call.return_value = {"ok": True, "host": None}
+    response, data = call(httpd, "POST", QUERY, body={"node": "worker", "command": "services"})
+    assert response.status == 502
+    assert data == {"error": "主機檢查回應格式錯誤"}
 
 
 def test_ssh_policy_and_pod_arguments(site):
