@@ -5,6 +5,9 @@ metadata:
   namespace: pullimage
 spec:
   replicas: 1
+  # 先停舊版再啟動新版，避免兩個 controller 同時建立／刪除 Job
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: pullimage
@@ -16,5 +19,5 @@ spec:
       serviceAccountName: pullimage-sa
       containers:
         - name: pullimage
-          image: cguaicadmin/pullimage:V1.0.0
+          image: cguaicadmin/pullimage:V1.0.1
           imagePullPolicy: Always
