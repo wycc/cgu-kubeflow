@@ -1,0 +1,18 @@
+# 預期 GPU 清單。部署前依實際硬體填寫；格式見 deploy/node-health/expected-gpus.example.yaml。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeflow-node-health-config
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+data:
+  expected-gpus.yaml: |
+    # 節點名稱 -> 預期 GPU 數量；0 代表這台不該有 GPU
+    nodes: {}
+    # fnmatch 樣式，nodes 沒列到時才套用
+    patterns: {}
+    # true：有 GPU 但不在清單上的節點列為 warning（預設 info）
+    strict: false
+    # 找 NVIDIA device plugin Pod 的 namespace；需與 rbac.yaml 的 RoleBinding 一致
+    device_plugin_namespaces: [kube-system, gpu-operator, nvidia-device-plugin]

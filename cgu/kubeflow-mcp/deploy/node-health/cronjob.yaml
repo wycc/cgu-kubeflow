@@ -1,0 +1,91 @@
+# 每 4 小時執行一次唯讀 Node / GPU 健診。
+#
+# - 報告寫入 PVC（kubeflow-node-health-reports），Pod 結束後仍可讀取。
+# - 同時把完整報告以 NODE_HEALTH_REPORT_JSON=... 印到 log，
+#   操作機可用 `kubectl logs ... | kubeflow-node-health ingest -` 匯入本機歷史。
+# - 有異常不會讓 Job 失敗；只有健診本身無法執行（API 不通、權限不足）才 exit 2。
+# - timeZone 需要 Kubernetes 1.27+；較舊版本請刪除並把 schedule 換算成 UTC。
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: kubeflow-node-health
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+spec:
+  schedule: "0 */4 * * *"
+  timeZone: Asia/Taipei
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 900
+  successfulJobsHistoryLimit: 6
+  failedJobsHistoryLimit: 6
+  jobTemplate:
+    metadata:
+      labels:
+        app.kubernetes.io/name: kubeflow-node-health
+    spec:
+      activeDeadlineSeconds: 600
+      backoffLimit: 1
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: kubeflow-node-health
+        spec:
+          serviceAccountName: kubeflow-node-health
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: node-health
+              # 部署前先用 deploy/node-health/Dockerfile 建置並推到叢集可拉取的 registry
+              image: REGISTRY/kubeflow-node-health:0.1.0
+              imagePullPolicy: IfNotPresent
+              args: [check, --output, summary, --log-json]
+              env:
+                - name: KUBEFLOW_MCP_INCLUSTER
+                  value: "true"
+                - name: NODE_HEALTH_MODE
+                  value: cronjob
+                - name: NODE_HEALTH_REPORT_DIR
+                  value: /var/lib/node-health
+                - name: NODE_HEALTH_EXPECTED_GPUS
+                  value: /etc/node-health/expected-gpus.yaml
+                - name: NODE_HEALTH_RETENTION_DAYS
+                  value: "90"
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: "1"
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              volumeMounts:
+                - name: reports
+                  mountPath: /var/lib/node-health
+                - name: config
+                  mountPath: /etc/node-health
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: reports
+              persistentVolumeClaim:
+                claimName: kubeflow-node-health-reports
+            - name: config
+              configMap:
+                name: kubeflow-node-health-config
+            - name: tmp
+              emptyDir:
+                sizeLimit: 16Mi

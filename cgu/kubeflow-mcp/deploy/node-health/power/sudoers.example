@@ -1,0 +1,4 @@
+# /etc/sudoers.d/nodeops on each Node the executor may reboot.
+# Install with: sudo visudo -cf sudoers.example && sudo install -m 0440 sudoers.example /etc/sudoers.d/nodeops
+# Only the reboot runs as root; boot ID, service and nvidia-smi checks need no sudo.
+nodeops ALL=(root) NOPASSWD: /usr/bin/systemctl reboot
