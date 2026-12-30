@@ -1,0 +1,105 @@
+# kubeflow-node-health 唯讀權限（定期 Node / GPU 健診）
+#
+# 只有 get/list，沒有任何寫入動作；與 kubeflow-mcp 的 ServiceAccount 分開，
+# 健診 CronJob 不會繼承 repair.* 或節點維護的權限。
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeflow-node-health
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeflow-node-health
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list]
+  # 選用：metrics-server 的 CPU / 記憶體用量；沒有 metrics-server 時只會記為資料缺口
+  - apiGroups: ["metrics.k8s.io"]
+    resources: [nodes]
+    verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeflow-node-health
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-health
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-health
+    namespace: kube-system
+---
+# 讀取 NVIDIA device plugin Pod 只需要 device plugin 所在 namespace 的 pods list，
+# 用 RoleBinding 限縮在這些 namespace，而不是整個叢集。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeflow-node-health-pod-reader
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeflow-node-health-pod-reader
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-health-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-health
+    namespace: kube-system
+---
+# 若叢集沒有 gpu-operator namespace，刪除這一段。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeflow-node-health-pod-reader
+  namespace: gpu-operator
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-health-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-health
+    namespace: kube-system
+---
+# k8s-device-plugin Helm chart 常見的 namespace；device plugin 不在這裡時刪除這一段。
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeflow-node-health-pod-reader
+  namespace: nvidia-device-plugin
+  labels:
+    app.kubernetes.io/name: kubeflow-node-health
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-health-pod-reader
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-health
+    namespace: kube-system

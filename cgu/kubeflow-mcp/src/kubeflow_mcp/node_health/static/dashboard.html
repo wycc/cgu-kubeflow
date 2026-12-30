@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Node 健診</title>
+  <link rel="stylesheet" href="/dashboard.css">
+  <link rel="stylesheet" href="/terminal.css">
+  <script src="/terminal.js" defer></script>
+  <script src="/dashboard.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>Node 健診</h1>
+      <span class="readonly" id="mode-label">唯讀 · 不執行修復</span>
+    </div>
+    <div class="live">
+      <span id="conn" class="conn off" title="即時連線狀態"></span>
+      <span id="conn-text">連線中…</span>
+      <span class="sep">·</span>
+      <span id="updated">尚未取得資料</span>
+      <span class="sep">·</span>
+      <span id="next"></span>
+      <button id="check-now" type="button">立即檢查</button>
+      <span id="account" class="account" hidden>
+        <span id="account-name"></span>
+        <a id="switch-account" href="/"></a>
+      </span>
+    </div>
+  </header>
+
+  <main>
+    <section id="banner" class="banner unknown" aria-live="polite">
+      <div class="banner-status" id="banner-status">⚪ 等待第一次健診</div>
+      <div class="banner-detail" id="banner-detail">健診每隔一段時間自動重跑，結果會即時更新。</div>
+    </section>
+
+    <section class="tiles" id="tiles"></section>
+
+    <div class="layout">
+      <section class="nodes-section">
+        <div class="section-head">
+          <h2>節點</h2>
+          <label class="filter"><input type="checkbox" id="only-problems"> 只看有問題的節點</label>
+        </div>
+        <div id="cluster-findings"></div>
+        <div id="nodes" class="nodes"></div>
+      </section>
+
+      <aside class="side">
+        <nav class="panel admin-shortcuts" id="admin-shortcuts" aria-label="管理工具" hidden>
+          <button type="button" data-view="gpu" aria-haspopup="dialog" aria-controls="admin-drawer">
+            <span><strong>GPU 與閒置 Notebook</strong><small id="gpu-summary">正在讀取清單…</small></span>
+          </button>
+          <button type="button" data-view="tools" aria-haspopup="dialog" aria-controls="admin-drawer">
+            <span><strong>叢集維運工具</strong><small id="tools-summary"></small></span>
+          </button>
+        </nav>
+        <section class="panel" id="audit-panel" hidden>
+          <h2>操作紀錄</h2>
+          <p class="hint" id="audit-hint">管理者的 BMC、電源、Notebook 與 OpenCode 操作。</p>
+          <ol id="audit" class="events"></ol>
+        </section>
+        <section class="panel">
+          <h2>即時變化</h2>
+          <p class="hint">跟上一次即時檢查比較；頁面開著時累積。</p>
+          <ol id="events" class="events"></ol>
+        </section>
+        <section class="panel" id="gaps-panel" hidden>
+          <h2>資料缺口</h2>
+          <p class="hint">這些部分無法判斷，不代表節點故障。</p>
+          <ul id="gaps" class="gaps"></ul>
+        </section>
+        <section class="panel">
+          <h2>歷史報告</h2>
+          <p class="hint">CronJob 或 <code>check</code> 存下的報告。</p>
+          <ol id="history" class="history"></ol>
+        </section>
+      </aside>
+    </div>
+  </main>
+
+  <dialog id="admin-drawer" aria-label="管理工具">
+    <header class="drawer-head">
+      <button type="button" id="gpu-view" data-view="gpu" aria-controls="gpu-section">GPU 與閒置 Notebook</button>
+      <button type="button" id="tools-view" data-view="tools" aria-controls="tools-section">叢集維運工具</button>
+      <button type="button" id="drawer-close" aria-label="關閉側邊欄">×</button>
+    </header>
+    <section class="tools-section" id="gpu-section" aria-labelledby="gpu-view" hidden>
+      <p class="hint" id="gpu-hint"></p>
+      <div class="gpu-toolbar">
+        <span id="work-launch" hidden></span>
+        <button type="button" id="nb-refresh">立即刷新</button>
+        <span class="hint" id="nb-refresh-status" aria-live="polite"></span>
+      </div>
+      <p class="gpu-status" id="gpu-status"></p>
+      <div class="gpu-nodes" id="gpu-nodes"></div>
+      <div class="nb-head">
+        <p class="hint" id="gpu-notes"></p>
+        <label class="filter"><input type="checkbox" id="only-idle"> 只看可能閒置</label>
+      </div>
+      <div class="nb-wrap">
+        <table class="nb-table">
+          <thead>
+            <tr><th>Notebook</th><th>判斷</th><th>GPU</th><th>已跑</th><th>CPU 平均／最高</th><th></th></tr>
+          </thead>
+          <tbody id="nb-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="tools-section" id="tools-section" aria-labelledby="tools-view" hidden>
+      <p class="hint" id="tools-hint"></p>
+      <details class="tools-guide">
+        <summary>使用流程</summary>
+        <ol class="tools-flow" aria-label="使用流程">
+          <li><b>填寫要查的對象</b><span>namespace、notebook 名稱，可加補充說明</span></li>
+          <li><b>開啟 OpenCode</b><span>建立新的工作階段，載入對應的 skill</span></li>
+          <li><b>AI 收集證據</b><span>用唯讀工具查資料，證據和推測分開寫</span></li>
+          <li><b>你決定要不要修</b><span>修復一律先給計畫，你在 OpenCode 同意才執行</span></li>
+          <li><b>修完再檢查</b><span>重新診斷，確認問題已解決</span></li>
+        </ol>
+      </details>
+      <div id="tools" class="tools"></div>
+    </section>
+  </dialog>
+
+  <dialog id="work-dialog" class="power-dialog" aria-labelledby="work-title">
+    <form method="dialog" id="work-form">
+      <h2 id="work-title"></h2>
+      <div id="work-body"></div>
+      <div id="work-message" role="status"></div>
+      <div class="dialog-actions"><button id="work-close" type="button">關閉</button></div>
+    </form>
+  </dialog>
+  <dialog id="power-dialog" class="power-dialog" aria-labelledby="power-title">
+    <form method="dialog" id="power-form">
+      <h2 id="power-title"></h2>
+      <div id="power-summary" class="verdict" role="status" aria-live="polite"></div>
+      <p class="hint" id="power-mode"></p>
+      <div id="power-plan"></div>
+      <label class="field">原因（會寫入操作紀錄）
+        <textarea id="power-reason" rows="2" maxlength="300" required></textarea>
+      </label>
+      <label class="field"><span>輸入 Node 名稱 <code id="power-node"></code> 以確認</span>
+        <input id="power-confirm" type="text" autocomplete="off" spellcheck="false" required>
+      </label>
+      <p class="form-error" id="power-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="power-cancel">取消</button>
+        <button type="submit" id="power-submit" class="danger" disabled>開始模擬執行</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="nb-dialog" class="power-dialog" aria-labelledby="nb-title">
+    <form method="dialog" id="nb-form">
+      <h2 id="nb-title"></h2>
+      <div id="nb-summary" class="verdict" role="status" aria-live="polite"></div>
+      <p class="hint" id="nb-mode"></p>
+      <div id="nb-plan"></div>
+      <label class="field">原因（會寫入操作紀錄和 Notebook 的 annotation）
+        <textarea id="nb-reason" rows="2" maxlength="300" required></textarea>
+      </label>
+      <label class="ack"><input type="checkbox" id="nb-notified"> 已通知這個 Notebook 的使用者</label>
+      <label class="field"><span>輸入 Notebook 名稱 <code id="nb-name"></code> 以確認</span>
+        <input id="nb-confirm" type="text" autocomplete="off" spellcheck="false" required>
+      </label>
+      <p class="form-error" id="nb-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="nb-cancel">取消</button>
+        <button type="submit" id="nb-submit" class="danger" disabled>開始模擬停止</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="ack-dialog" class="power-dialog ack-dialog" aria-labelledby="ack-title">
+    <form method="dialog" id="ack-form">
+      <h2 id="ack-title"></h2>
+      <div id="ack-body"></div>
+      <label class="ack"><input type="checkbox" id="ack-check"> 我已確認這些資料遺失沒有影響（或已另外備份），並了解這次操作會刪除它們</label>
+      <div class="dialog-actions">
+        <button type="button" id="ack-cancel">取消</button>
+        <button type="submit" id="ack-confirm" class="danger" disabled>確認</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="resume-dialog" class="power-dialog" aria-labelledby="resume-title">
+    <form method="dialog" id="resume-form">
+      <h2 id="resume-title"></h2>
+      <div id="resume-summary" class="verdict" role="status" aria-live="polite"></div>
+      <div id="resume-plan"></div>
+      <label class="field">原因（至少 4 個字，會寫入操作紀錄）
+        <textarea id="resume-reason" rows="2" maxlength="300" required></textarea>
+      </label>
+      <p class="form-error" id="resume-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="resume-cancel">取消</button>
+        <button type="submit" id="resume-submit" class="danger" disabled>清除維護紀錄</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="result-dialog" class="power-dialog result-dialog" aria-labelledby="result-title">
+    <form method="dialog">
+      <h2 id="result-title"></h2>
+      <div id="result-body"></div>
+      <div class="dialog-actions">
+        <button type="submit" class="primary">知道了</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>

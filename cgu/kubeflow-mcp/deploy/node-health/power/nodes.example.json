@@ -1,0 +1,17 @@
+{
+  "gpu-worker-1": {
+    "host": "192.0.2.27",
+    "user": "nodeops",
+    "gpu_expected": 1,
+    "allow_vm_stop": false,
+    "ping": true,
+    "services": ["kubelet", "docker"]
+  },
+  "cpu-worker-1": {
+    "host": "192.0.2.26",
+    "user": "nodeops",
+    "allow_vm_stop": false,
+    "ping": true,
+    "services": ["kubelet", "docker"]
+  }
+}

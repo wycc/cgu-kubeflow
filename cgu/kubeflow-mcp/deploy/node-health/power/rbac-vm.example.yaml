@@ -1,0 +1,24 @@
+# Optional, per approved namespace. Requires allow_vm_stop: true for that Node.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeflow-node-power-vm
+  namespace: maintenance-test
+rules:
+  - apiGroups: [kubevirt.io]
+    resources: [virtualmachines]
+    verbs: [patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeflow-node-power-vm
+  namespace: maintenance-test
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: kubeflow-node-power-vm
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-power
+    namespace: kube-system

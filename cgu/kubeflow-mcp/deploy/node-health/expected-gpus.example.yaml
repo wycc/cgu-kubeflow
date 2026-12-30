@@ -1,0 +1,17 @@
+# 預期 GPU 清單範例（YAML 或 JSON 皆可）
+# 未列在此檔的節點會改用 KUBEFLOW_MCP_NODE_CONFIG（nodes.json）裡的 gpu_expected。
+gpu_resource: nvidia.com/gpu
+strict: false
+device_plugin_namespaces: [kube-system, gpu-operator, nvidia-device-plugin]
+nodes:
+  gpu-worker-01: 2
+  gpu-worker-02: 8
+  cpu-worker-01: 0
+patterns:
+  "dgx-*": 8
+thresholds:
+  heartbeat_stale_seconds: 900
+  cpu_usage_warning: 0.9
+  memory_usage_warning: 0.9
+  device_plugin_restart_warning: 5
+  usage_sustain_checks: 5        # 常駐服務中連續幾次超標才列為 warning

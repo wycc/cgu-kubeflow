@@ -1,0 +1,47 @@
+# Reboot executor (kubeflow-node-power): exactly what node_ops.reboot uses.
+# Apply as a cluster admin: kubectl apply -f deploy/node-health/power/rbac.yaml
+# Then: SA_NAME=kubeflow-node-power deploy/make-kubeconfig.sh > kubeconfig
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: kubeflow-node-power
+  namespace: kube-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeflow-node-power
+rules:
+  # Read the Node, its Pods and events; cordon/uncordon and the maintenance annotation.
+  - apiGroups: [""]
+    resources: [nodes]
+    verbs: [get, list, patch]
+  - apiGroups: [""]
+    resources: [pods, events]
+    verbs: [list]
+  # Drain through the Eviction API so PodDisruptionBudgets are honoured; no pod delete.
+  - apiGroups: [""]
+    resources: [pods/eviction]
+    verbs: [create]
+  # Preflight: a PodDisruptionBudget that allows no eviction blocks the reboot up front.
+  - apiGroups: [policy]
+    resources: [poddisruptionbudgets]
+    verbs: [list]
+  # Preflight: Pods with node-bound volumes block the reboot.
+  - apiGroups: [""]
+    resources: [persistentvolumeclaims, persistentvolumes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeflow-node-power
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-power
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-power
+    namespace: kube-system

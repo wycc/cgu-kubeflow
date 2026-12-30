@@ -1,0 +1,29 @@
+# Optional: lets the reboot executor (kubeflow-node-power) stop Kubeflow notebooks for the
+# dashboard admin. Applied separately from rbac.yaml so it can be approved on its own.
+# Apply as a cluster admin: kubectl apply -f deploy/node-health/power/rbac-notebooks.yaml
+# Then reinstall with --notebook-stop so the executor runs with --allow-notebook-stop.
+#
+# What it allows: read a Notebook and patch it (the kubeflow-resource-stopped annotation).
+# Listing the notebook's Pods uses `pods list` from rbac.yaml. No delete, no Profile access.
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeflow-node-power-notebooks
+rules:
+  - apiGroups: [kubeflow.org]
+    resources: [notebooks]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeflow-node-power-notebooks
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: kubeflow-node-power-notebooks
+subjects:
+  - kind: ServiceAccount
+    name: kubeflow-node-power
+    namespace: kube-system
