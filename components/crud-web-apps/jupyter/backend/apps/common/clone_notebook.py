@@ -3,6 +3,7 @@ import yaml
 import time,os
 import traceback
 from kubernetes.config.config_exception import ConfigException
+from werkzeug.exceptions import BadRequest
 # Load the Kubernetes configuration
 # Create API endpoints for the core API and custom object API
 
@@ -193,6 +194,14 @@ class CloneNotebook:
     # Fetch the PVC by name
     pvc = self.fetch_pvc(namespace,oldpvcname)
     print(f"Fetch PVC {oldpvcname} from namespace {namespace}")
+    if clone:
+      # Check the source before anything is deleted or created. Only NFS volumes can be shared by a second PV. For any other type
+      # (e.g. iSCSI) the NFS address in sample_pv.yaml would be left in the new PV, and the notebook would hang on mounting it.
+      if not pvc.spec.volume_name:
+        raise BadRequest(f"Volume {namespace}/{oldpvcname} cannot be cloned: it is not bound to a storage volume.")
+      pv = self.fetch_pv(pvc.spec.volume_name)
+      if pv.spec.nfs is None:
+        raise BadRequest(f"Volume {namespace}/{oldpvcname} cannot be cloned: only NFS volumes are supported.")
     # delete the new pvc if it exists
     try:
       core_api.delete_namespaced_persistent_volume_claim(
@@ -202,11 +211,7 @@ class CloneNotebook:
     except:
       pass
     if clone:
-      # Fetch the PV by name
       print("clone the PV")
-      pv = self.fetch_pv(pvc.spec.volume_name)
-
-
       # Clone the PV
       newpvname = pv.metadata.name + '-' + target_namespace+'-'+newpvcname
       self.clone_pv(pv.metadata.name, newpvname)
